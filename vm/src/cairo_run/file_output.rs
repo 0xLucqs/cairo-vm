@@ -27,9 +27,13 @@ fn memory_value_bytes(cell: &MemoryCell, bases: &[usize]) -> [u8; 32] {
         bytes[..8].copy_from_slice(&(target as u64).to_le_bytes());
         bytes
     } else {
-        cell.as_felt()
-            .expect("populated integer cell")
-            .to_bytes_le()
+        let digits =
+            crate::math_utils::felt_le_digits(&cell.as_felt().expect("populated integer cell"));
+        let mut bytes = [0; 32];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip(digits) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::air_private_input::{PrivateInput, PrivateInputPair};
 
 use crate::{
-    math_utils::{felt_from_u32, small_signed_felt},
+    math_utils::{felt_from_u32, felt_le_digits, small_signed_felt},
     Felt252,
 };
 use crate::{
@@ -35,7 +35,7 @@ impl BitwiseInputs {
         }
         let limbs = |addr, f: &Felt252| -> Result<[u64; 4], RunnerError> {
             const LEADING_BITS: u64 = 0xf800000000000000;
-            let digits = f.to_le_digits();
+            let digits = felt_le_digits(f);
             if digits[3] & LEADING_BITS != 0 {
                 return Err(RunnerError::IntegerBiggerThanPowerOfTwo(Box::new((
                     addr,

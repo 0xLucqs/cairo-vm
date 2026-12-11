@@ -31,6 +31,28 @@ const SMALL_FELT_LOW_FACTOR: u64 = 32;
 const SMALL_FELT_HIGH_FACTOR: u64 = 544;
 const SMALL_FELT_POSITIVE_HIGH: u64 = 0x0800000000000010;
 
+/// Reduce the four-word Montgomery value by R = 2^256. The Cairo modulus
+/// is H * 2^192 + 1, so only its high word requires a multiplication.
+#[inline]
+pub(crate) fn felt_le_digits(value: &Felt252) -> [u64; 4] {
+    const H: u64 = (1 << 59) + 17;
+    let [mut d, mut c, mut b, mut a] = value.to_raw();
+    for _ in 0..4 {
+        // Adding m*p cancels the low word. Divide the sum by 2^64.
+        let m = a.wrapping_neg();
+        let (next_a, carry) = b.overflowing_add(u64::from(a != 0));
+        let (next_b, carry) = c.overflowing_add(u64::from(carry));
+        let high = u128::from(m) * u128::from(H) + u128::from(d) + u128::from(carry);
+        [a, b, c, d] = [next_a, next_b, high as u64, (high >> 64) as u64];
+    }
+    // Even for arbitrary raw words the result is strictly below p+1,
+    // since both the input and the accumulated multiplier are below R.
+    if d == H && c == 0 && b == 0 && a == 1 {
+        return [0; 4];
+    }
+    [a, b, c, d]
+}
+
 /// For Cairo's prime and R=2^256, R = -544*2^192 - 32 (mod p). Small u32
 /// values therefore have a directly computable, canonical Montgomery representation.
 #[inline]
@@ -481,10 +503,30 @@ mod tests {
 
     use proptest::prelude::*;
 
+    #[test]
+    fn canonical_digits_of_multiples_of_modulus_and_neighbors() {
+        for k in 0..32_u64 {
+            for low in [k.wrapping_sub(1), k, k + 1, u64::MAX] {
+                let value = Felt252::from_raw([k * ((1 << 59) + 17), 0, 0, low]);
+                assert_eq!(
+                    felt_le_digits(&value),
+                    value.to_le_digits(),
+                    "k={k} low={low}"
+                );
+            }
+        }
+    }
+
     // Only used in proptest for now
     use num_bigint::Sign;
 
     proptest! {
+        #[test]
+        fn canonical_digits_match_field_library(raw: [u64; 4]) {
+            let value = Felt252::from_raw(raw);
+            prop_assert_eq!(felt_le_digits(&value), value.to_le_digits());
+        }
+
         #[test]
         fn small_felt_conversion_matches_field_library(value in any::<u32>()) {
             let expected = Felt252::from(value);

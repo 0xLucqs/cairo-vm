@@ -259,6 +259,33 @@ impl Memory {
         Some((program, stack))
     }
 
+    // Dense execution stacks grow throughout a run. At a capacity boundary, leave room for
+    // further appends without initializing cells or changing the segment's logical size.
+    // Keep tiny stacks on Vec's ordinary policy and cap this growth policy at 256 MiB.
+    const MIN_STACK_RESERVE_CELLS: usize = 4096;
+    const MAX_STACK_RESERVE_CELLS: usize = (256 << 20) / size_of::<MemoryCell>();
+    const STACK_GROWTH_FACTOR: usize = 32;
+
+    #[cold]
+    fn grow_segment(
+        segment: &mut Vec<MemoryCell>,
+        additional: usize,
+        dense_execution: bool,
+    ) -> Result<(), MemoryError> {
+        let len = segment.len();
+        if dense_execution
+            && (Self::MIN_STACK_RESERVE_CELLS..Self::MAX_STACK_RESERVE_CELLS).contains(&len)
+        {
+            let target = (len * Self::STACK_GROWTH_FACTOR).min(Self::MAX_STACK_RESERVE_CELLS);
+            if target - len >= additional && segment.try_reserve_exact(target - len).is_ok() {
+                return Ok(());
+            }
+        }
+        segment
+            .try_reserve(additional)
+            .map_err(|_| MemoryError::VecCapacityExceeded)
+    }
+
     /// Appends directly only when no validation rule can observe intermediate writes.
     #[inline]
     pub(crate) fn try_append_execution(
@@ -280,9 +307,9 @@ impl Memory {
         if segment.len() != offset {
             return Ok(false);
         }
-        segment
-            .try_reserve(cells.len())
-            .map_err(|_| MemoryError::VecCapacityExceeded)?;
+        if cells.len() > segment.capacity() - segment.len() {
+            Self::grow_segment(segment, cells.len(), true)?;
+        }
         segment.extend_from_slice(cells);
         Ok(true)
     }
@@ -318,9 +345,13 @@ impl Memory {
             let new_len = value_offset
                 .checked_add(1)
                 .ok_or(MemoryError::VecCapacityExceeded)?;
-            segment
-                .try_reserve(new_len - len)
-                .map_err(|_| MemoryError::VecCapacityExceeded)?;
+            if new_len > segment.capacity() {
+                Self::grow_segment(
+                    segment,
+                    new_len - len,
+                    key.segment_index == 1 && len == value_offset,
+                )?;
+            }
             segment.resize(value_offset, MemoryCell::NONE);
             segment.push(MemoryCell::new(val));
         } else {
@@ -2084,6 +2115,32 @@ mod memory_tests {
             mem.get_integer((0, sparse_offset).into()).unwrap().as_ref(),
             &Felt252::TWO
         );
+    }
+
+    #[test]
+    fn dense_execution_growth_preserves_length_cells_and_access_flags() {
+        let threshold = Memory::MIN_STACK_RESERVE_CELLS;
+        for batch in [false, true] {
+            let mut mem = Memory::new();
+            mem.data.push(Vec::new());
+            mem.data.push(vec![MemoryCell::NONE; threshold]);
+            let offset = mem.data[1].capacity();
+            mem.data[1].resize(offset, MemoryCell::NONE);
+            mem.insert((1, 0).into(), Felt252::ONE).unwrap();
+            mem.mark_as_accessed((1, 0).into());
+            if batch {
+                assert!(mem
+                    .try_append_execution(offset, &[MemoryCell::new(Felt252::TWO.into())])
+                    .unwrap());
+            } else {
+                mem.insert((1, offset).into(), Felt252::TWO).unwrap();
+            }
+            assert!(mem.data[1].capacity() >= offset * Memory::STACK_GROWTH_FACTOR);
+            assert_eq!(mem.data[1].len(), offset + 1);
+            assert!(mem.is_accessed(&(1, 0).into()).unwrap());
+            assert!(mem.data[1][1..offset].iter().all(MemoryCell::is_none));
+            assert_eq!(*mem.get_integer((1, offset).into()).unwrap(), Felt252::TWO);
+        }
     }
 
     #[test]

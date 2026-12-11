@@ -28,7 +28,12 @@ pub fn pow(
         .map_err(|_| {
             HintError::IdentifierHasNoMember(Box::new(("prev_locs".to_string(), "exp".to_string())))
         })?;
-    let locs_bit = prev_locs_exp.mod_floor(&Felt252::TWO.try_into().unwrap());
+    let low_word = crate::math_utils::felt_le_digits(&prev_locs_exp)[0];
+    let locs_bit = if low_word & 1 == 0 {
+        Felt252::ZERO
+    } else {
+        Felt252::ONE
+    };
     insert_value_from_var_name("locs", locs_bit, vm, ids_data, ap_tracking)?;
     Ok(())
 }
@@ -62,6 +67,28 @@ mod tests {
         assert_matches!(run_hint!(vm, ids_data, hint_code), Ok(()));
         //Check hint memory inserts
         check_memory![vm.segments.memory, ((1, 12), 1)];
+    }
+
+    #[test]
+    fn pow_hint_uses_the_canonical_low_bit() {
+        let odd =
+            Felt252::from_hex("0x100000000000000000000000000000000000000000000000001").unwrap();
+        for exponent in [
+            Felt252::ZERO,
+            Felt252::ONE,
+            odd,
+            odd + Felt252::ONE,
+            Felt252::MAX,
+        ] {
+            let mut vm = vm_with_range_check!();
+            vm.run_context.fp = 12;
+            add_segments!(vm, 2);
+            vm.insert_value((1, 11).into(), exponent).unwrap();
+            let ids = non_continuous_ids_data![("prev_locs", -5), ("locs", 0)];
+            let expected = exponent.mod_floor(&Felt252::TWO.try_into().unwrap());
+            pow(&mut vm, &ids, &ApTracking::default()).unwrap();
+            assert_eq!(*vm.get_integer((1, 12).into()).unwrap(), expected);
+        }
     }
 
     #[test]
