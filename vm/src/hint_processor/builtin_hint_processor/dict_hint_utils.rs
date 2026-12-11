@@ -142,12 +142,7 @@ pub fn dict_write(
     let dict_ptr_prev_value = (dict_ptr + 1_i32)?;
     //Tracker set to track next dictionary entry
     tracker.current_ptr.offset += DICT_ACCESS_SIZE;
-    //Get previous value
-    let prev_value = tracker.get_value(&key)?.clone();
-    //Insert new value into tracker
-    tracker.insert_value(&key, &new_value);
-    //Insert previous value into dict_ptr.prev_value
-    //Addres for dict_ptr.prev_value should be dict_ptr* + 1 (defined above)
+    let prev_value = std::mem::replace(tracker.get_value_mut(&key)?, new_value);
     vm.insert_value(dict_ptr_prev_value, prev_value)?;
     Ok(())
 }
@@ -179,16 +174,16 @@ pub fn dict_update(
     let mut dict = dict_manager_ref.borrow_mut();
     let tracker = dict.get_tracker_mut(dict_ptr)?;
     //Check that prev_value is equal to the current value at the given key
-    let current_value = tracker.get_value(&key)?;
+    let current_value = tracker.get_value_mut(&key)?;
     if current_value != &prev_value {
         return Err(HintError::WrongPrevValue(Box::new((
             prev_value,
-            current_value.into(),
+            current_value.clone(),
             key,
         ))));
     }
     //Update Value
-    tracker.insert_value(&key, &new_value);
+    *current_value = new_value;
     tracker.current_ptr.offset += DICT_ACCESS_SIZE;
     Ok(())
 }
@@ -544,6 +539,30 @@ mod tests {
             run_hint!(vm, ids_data, hint_code, &mut exec_scopes),
             Err(HintError::NoValueForKey(bx)) if *bx == MaybeRelocatable::from(5)
         );
+        check_dict_ptr!(exec_scopes, 2, (2, 3));
+        let manager = exec_scopes.get_dict_manager().unwrap();
+        assert!(manager.borrow().trackers[&2]
+            .get_dictionary_ref()
+            .is_empty());
+    }
+
+    #[test]
+    fn dict_write_conflicting_previous_cell_keeps_tracker_update() {
+        let mut vm = vm!();
+        vm.run_context.fp = 3;
+        vm.segments = segments![((1, 0), 5), ((1, 1), 17), ((1, 2), (2, 0)), ((2, 1), 99)];
+        let mut exec_scopes = ExecutionScopes::new();
+        dict_manager_default!(exec_scopes, 2, 2);
+        let ids_data = ids_data!["key", "new_value", "dict_ptr"];
+
+        assert_matches!(
+            run_hint!(vm, ids_data, hint_code::DICT_WRITE, &mut exec_scopes),
+            Err(HintError::Memory(MemoryError::InconsistentMemory(bx)))
+                if *bx == ((2, 1).into(), 99.into(), 2.into())
+        );
+        check_dict_ptr!(exec_scopes, 2, (2, 3));
+        check_dictionary![exec_scopes, 2, (5, 17)];
+        check_memory![vm.segments.memory, ((2, 1), 99)];
     }
 
     #[test]
@@ -616,6 +635,8 @@ mod tests {
             Err(HintError::WrongPrevValue(bx))
             if *bx == (MaybeRelocatable::from(11), MaybeRelocatable::from(10), MaybeRelocatable::from(5))
         );
+        check_dictionary![exec_scopes, 2, (5, 10)];
+        check_dict_ptr!(exec_scopes, 2, (2, 0));
     }
 
     #[test]
@@ -734,6 +755,15 @@ mod tests {
             run_hint!(vm, ids_data, hint_code, &mut exec_scopes),
             Err(HintError::WrongPrevValue(bx))
             if *bx == (MaybeRelocatable::from(10), MaybeRelocatable::from(17), MaybeRelocatable::from(6))
+        );
+        check_dict_ptr!(exec_scopes, 2, (2, 0));
+        // Inspect the backing map directly because a default lookup would insert the key.
+        let manager = exec_scopes.get_dict_manager().unwrap();
+        assert_eq!(
+            manager.borrow().trackers[&2]
+                .get_dictionary_ref()
+                .get(&6.into()),
+            Some(&17.into())
         );
     }
 

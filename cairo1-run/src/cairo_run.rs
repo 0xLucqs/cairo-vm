@@ -39,6 +39,7 @@ use std::{collections::HashMap, iter::Peekable};
 
 use cairo1_hint_processor::hint_processor::Cairo1HintProcessor;
 use cairo_vm::{
+    cairo_run::CairoRunOutput,
     math_utils::signed_felt,
     serde::deserialize_program::{ApTracking, FlowTrackingData, HintParams, ReferenceManager},
     types::{
@@ -165,6 +166,32 @@ pub fn cairo_run_program(
     sierra_program: &SierraProgram,
     cairo_run_config: Cairo1RunConfig,
 ) -> Result<(CairoRunner, Vec<MaybeRelocatable>, Option<String>), Error> {
+    let (mut runner, values, output) = execute_program(sierra_program, &cairo_run_config)?;
+    runner.relocate(
+        cairo_run_config.relocate_mem,
+        cairo_run_config.trace_enabled,
+    )?;
+    Ok((runner, values, output))
+}
+
+/// Runs a Cairo 1 program and prepares its requested trace and memory for file output.
+pub fn cairo_run_program_for_file_output(
+    sierra_program: &SierraProgram,
+    cairo_run_config: Cairo1RunConfig,
+) -> Result<(CairoRunOutput, Vec<MaybeRelocatable>, Option<String>), Error> {
+    let (runner, values, output) = execute_program(sierra_program, &cairo_run_config)?;
+    let files = CairoRunOutput::new(
+        runner,
+        cairo_run_config.relocate_mem,
+        cairo_run_config.trace_enabled,
+    )?;
+    Ok((files, values, output))
+}
+
+fn execute_program(
+    sierra_program: &SierraProgram,
+    cairo_run_config: &Cairo1RunConfig<'_>,
+) -> Result<(CairoRunner, Vec<MaybeRelocatable>, Option<String>), Error> {
     let metadata = calc_metadata_ap_change_only(sierra_program)
         .map_err(|_| VirtualMachineError::Unexpected)?;
     let sierra_program_registry = ProgramRegistry::<CoreType, CoreLibfunc>::new(sierra_program)?;
@@ -212,7 +239,7 @@ pub fn cairo_run_program(
         &casm_program,
         &type_sizes,
         main_func,
-        &cairo_run_config,
+        cairo_run_config,
     )?;
 
     let return_type_size = return_type_id
@@ -282,7 +309,7 @@ pub fn cairo_run_program(
 
     let mut runner = CairoRunner::new(&program, &cairo_run_config.run_config()?);
     let end = runner.initialize(cairo_run_config.proof_mode)?;
-    load_arguments(&mut runner, &cairo_run_config, main_func)?;
+    load_arguments(&mut runner, cairo_run_config, main_func)?;
 
     // Run it until the end / infinite loop in proof_mode
     runner.run_until_pc(end, &mut hint_processor)?;
@@ -363,11 +390,6 @@ pub fn cairo_run_program(
             runner.finalize_segments()?;
         }
     }
-
-    runner.relocate(
-        cairo_run_config.relocate_mem,
-        cairo_run_config.trace_enabled,
-    )?;
 
     Ok((runner, return_values, serialized_output))
 }
@@ -1623,6 +1645,66 @@ mod tests {
                     .map(|n| n.as_str().starts_with("core::panics::PanicResult::"))
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn file_exports_match_dense_runs_and_return_values() {
+        use cairo_vm::cairo_run::{write_encoded_memory, write_encoded_trace};
+        use std::io::BufWriter;
+
+        let program =
+            compile_to_sierra("../cairo_programs/cairo-1-programs/serialized_output/simple.cairo");
+        for (proof_mode, append_return_values) in [(false, false), (false, true), (true, false)] {
+            for (trace_enabled, relocate_mem) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let config = || Cairo1RunConfig {
+                    layout: LayoutName::all_cairo,
+                    proof_mode,
+                    append_return_values,
+                    trace_enabled,
+                    relocate_mem,
+                    serialize_output: true,
+                    finalize_builtins: true,
+                    ..Default::default()
+                };
+                let (runner, values, output) = cairo_run_program(&program, config()).unwrap();
+                let (files, file_values, file_output) =
+                    cairo_run_program_for_file_output(&program, config()).unwrap();
+                assert_eq!(values, file_values);
+                assert_eq!(output, file_output);
+                assert_eq!(files.trace_file().is_some(), trace_enabled);
+                assert_eq!(runner.relocated_trace.is_some(), trace_enabled);
+                if let Some(trace) = files.trace_file() {
+                    let mut expected = Vec::new();
+                    write_encoded_trace(runner.relocated_trace.as_ref().unwrap(), &mut expected)
+                        .unwrap();
+                    let mut writer = BufWriter::with_capacity(24 * 1024, Vec::new());
+                    trace.write_buffered(&mut writer).unwrap();
+                    assert_eq!(expected, writer.into_inner().unwrap());
+                }
+                let mut expected = Vec::new();
+                write_encoded_memory(&runner.relocated_memory, &mut expected).unwrap();
+                let mut memory = Vec::new();
+                files.write_memory(&mut memory).unwrap();
+                assert_eq!(expected, memory);
+                if proof_mode && trace_enabled && relocate_mem {
+                    assert_eq!(
+                        runner.get_air_private_input(),
+                        files.runner().get_air_private_input()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(runner.get_air_public_input().unwrap()).unwrap(),
+                        serde_json::to_value(files.get_air_public_input().unwrap()).unwrap()
+                    );
+                } else if !proof_mode {
+                    assert_eq!(
+                        runner.get_cairo_pie().unwrap(),
+                        files.runner().get_cairo_pie().unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[rstest]

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::vm::{
     errors::{trace_errors::TraceError, vm_errors::VirtualMachineError},
-    trace::trace_entry::RelocatedTraceEntry,
+    trace::trace_entry::{RelocatedTraceEntry, TraceSummary},
 };
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -107,14 +107,31 @@ impl<'a> PublicInput<'a> {
         trace: &[RelocatedTraceEntry],
         rc_limits: (isize, isize),
     ) -> Result<Self, PublicInputError> {
+        Self::new_with_trace_summary(
+            |address| memory.get(address).copied(),
+            layout,
+            public_memory_addresses,
+            memory_segment_addresses,
+            trace.into(),
+            rc_limits,
+        )
+    }
+
+    pub(crate) fn new_with_trace_summary(
+        memory_value: impl Fn(usize) -> Option<Option<Felt252>>,
+        layout: &'a str,
+        public_memory_addresses: &[(usize, usize)],
+        memory_segment_addresses: HashMap<&'static str, (usize, usize)>,
+        trace: TraceSummary,
+        rc_limits: (isize, isize),
+    ) -> Result<Self, PublicInputError> {
         let memory_entry =
             |addresses: &(usize, usize)| -> Result<PublicMemoryEntry, PublicInputError> {
                 let (address, page) = addresses;
                 Ok(PublicMemoryEntry {
                     address: *address,
                     page: *page,
-                    value: *memory
-                        .get(*address)
+                    value: memory_value(*address)
                         .ok_or(PublicInputError::MemoryNotFound(*address))?,
                 })
             };
@@ -125,15 +142,14 @@ impl<'a> PublicInput<'a> {
 
         let (rc_min, rc_max) = rc_limits;
 
-        let trace_first = trace.first().ok_or(PublicInputError::EmptyTrace)?;
-        let trace_last = trace.last().ok_or(PublicInputError::EmptyTrace)?;
+        let (trace_first, trace_last) = trace.endpoints.ok_or(PublicInputError::EmptyTrace)?;
 
         Ok(PublicInput {
             layout,
             dynamic_params: (),
             rc_min,
             rc_max,
-            n_steps: trace.len(),
+            n_steps: trace.len,
             memory_segments: {
                 let mut memory_segment_addresses = memory_segment_addresses
                     .into_iter()

@@ -157,8 +157,16 @@ impl Add<i32> for Relocatable {
 impl Add<&Felt252> for Relocatable {
     type Output = Result<Relocatable, MathError>;
     fn add(self, other: &Felt252) -> Result<Relocatable, MathError> {
-        let new_offset = (self.offset as u64 + other)
-            .and_then(|x| x.to_usize())
+        let new_offset = crate::math_utils::small_signed_felt(other)
+            .map(|small| {
+                let magnitude = usize::try_from(small.unsigned_abs()).ok()?;
+                if small >= 0 {
+                    self.offset.checked_add(magnitude)
+                } else {
+                    self.offset.checked_sub(magnitude)
+                }
+            })
+            .unwrap_or_else(|| (self.offset as u64 + other).and_then(|x| x.to_usize()))
             .ok_or_else(|| {
                 MathError::RelocatableAddFelt252OffsetExceeded(Box::new((self, *other)))
             })?;
@@ -412,6 +420,14 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn add_relocatable_small_signed_felt(offset in any::<usize>(), magnitude in any::<u32>(), negative in any::<bool>()) {
+            let displacement = if negative { -Felt252::from(magnitude) } else { Felt252::from(magnitude) };
+            let relocatable = Relocatable::from((2, offset));
+            let expected = (Felt252::from(offset) + displacement).to_usize().map(|x| Relocatable::from((2, x)));
+            prop_assert_eq!((relocatable + &displacement).ok(), expected);
+        }
+
         #[test]
         fn add_relocatable_felt(offset in any::<u64>(), ref bigint in any::<[u8; 32]>()) {
             let big = &Felt252::from_bytes_be(bigint);

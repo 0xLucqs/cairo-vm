@@ -4,7 +4,7 @@ use cairo_vm::types::builtin_name::BuiltinName;
 use cairo_vm::types::layout_name::LayoutName;
 use cairo_vm::types::relocatable::MaybeRelocatable;
 use cairo_vm::vm::errors::cairo_run_errors::CairoRunError;
-use cairo_vm::vm::runners::cairo_runner::{CairoArg, CairoRunner, RunResources};
+use cairo_vm::vm::runners::cairo_runner::{CairoArg, CairoRunner, ResourceTracker, RunResources};
 use cairo_vm::vm::runners::function_runner::EntryPoint;
 use cairo_vm::Felt252;
 
@@ -12,6 +12,21 @@ use crate::hint_processor::Cairo1HintProcessor;
 use crate::program_from_casm_contract_class;
 
 mod run_from_entrypoint_tests;
+
+#[test]
+fn compiled_blocks_require_an_unlimited_casm_hint_budget() {
+    for validate_segment_arena in [false, true] {
+        let unlimited =
+            Cairo1HintProcessor::new(&[], RunResources::default(), validate_segment_arena);
+        assert!(unlimited.allows_unmetered_blocks());
+        let mut metered =
+            Cairo1HintProcessor::new(&[], RunResources::new(1), validate_segment_arena);
+        assert!(!metered.allows_unmetered_blocks());
+        metered.consume_step();
+        assert!(metered.consumed());
+        assert!(!metered.allows_unmetered_blocks());
+    }
+}
 
 // Runs a contract entrypoint with given arguments and checks its return values
 // Doesn't use a syscall_handler

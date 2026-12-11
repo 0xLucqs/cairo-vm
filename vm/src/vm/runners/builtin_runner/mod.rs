@@ -25,12 +25,13 @@ use crate::vm::errors::memory_errors::{self, InsufficientAllocatedCellsError, Me
 use crate::vm::errors::runner_errors::RunnerError;
 use crate::vm::errors::vm_errors::VirtualMachineError;
 use crate::vm::vm_core::VirtualMachine;
-use crate::vm::vm_memory::memory::Memory;
+use crate::vm::vm_memory::memory::{Memory, MemoryCell};
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 
 mod bitwise;
 mod ec_op;
 mod hash;
+mod instance_outputs;
 mod keccak;
 mod modulo;
 mod output;
@@ -313,6 +314,64 @@ impl BuiltinRunner {
             BuiltinRunner::Poseidon(ref poseidon) => poseidon.deduce_memory_cell(address, memory),
             _ => Ok(None),
         }
+    }
+
+    /// Verify the output suffix of each builtin instance in address order.
+    /// Staging missing outputs makes completion atomic within a segment on error.
+    pub(crate) fn check_output_cells<const FILL_HOLES: bool>(
+        &self,
+        memory: &Memory,
+    ) -> Result<Vec<(usize, MemoryCell)>, VirtualMachineError> {
+        let mut missing = Vec::new();
+        let stride = self.cells_per_instance() as usize;
+        let inputs = self.n_input_cells() as usize;
+        if inputs == stride {
+            return Ok(missing);
+        }
+
+        let segment_index = self.base();
+        let segment = &memory.data[segment_index];
+        for (i, instance) in segment.chunks(stride).enumerate() {
+            if instance.len() <= inputs {
+                break;
+            }
+            let start = i * stride;
+            let base = Relocatable::from((segment_index as isize, start));
+            let bitwise_inputs = if matches!(self, Self::Bitwise(_)) {
+                let Some(values) = bitwise::BitwiseInputs::read(memory, base)? else {
+                    continue;
+                };
+                Some(values)
+            } else {
+                None
+            };
+            for (output, cell) in instance[inputs..].iter().enumerate() {
+                let offset = start + inputs + output;
+                let value = match &bitwise_inputs {
+                    Some(_) if !FILL_HOLES && cell.is_none() => continue,
+                    Some(values) => values.output(output).into(),
+                    None => {
+                        let addr = Relocatable::from((segment_index as isize, offset));
+                        let Some(value) = self.deduce_memory_cell(addr, memory)? else {
+                            continue;
+                        };
+                        value
+                    }
+                };
+                match cell.get_value() {
+                    Some(actual) if actual != value => {
+                        return Err(VirtualMachineError::InconsistentAutoDeduction(Box::new((
+                            self.name(),
+                            value,
+                            Some(actual),
+                        ))));
+                    }
+                    None if FILL_HOLES => missing.push((offset, MemoryCell::new(value))),
+                    _ => {}
+                }
+            }
+        }
+        Ok(missing)
     }
 
     pub fn get_memory_segment_addresses(&self) -> (usize, Option<usize>) {
@@ -726,6 +785,59 @@ mod tests {
     use crate::vm::errors::memory_errors::InsufficientAllocatedCellsError;
     use crate::vm::vm_memory::memory::MemoryCell;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn bitwise_instance_completion_stages_holes_and_reports_first_error_in_order() {
+        let mut vm = vm!();
+        vm.builtin_runners
+            .push(BitwiseBuiltinRunner::new(Some(8), true).into());
+        let memory = &mut vm.segments.memory;
+        memory.data.push(Vec::new());
+        // The first instance has three missing outputs. A wrong XOR in the second
+        // must fail before any of those holes become observable.
+        for (offset, value) in [(0, 3u32), (1, 5), (5, u32::MAX), (6, 9), (8, 77)] {
+            memory
+                .insert((0, offset).into(), crate::Felt252::from(value))
+                .unwrap();
+        }
+        let check_error = |error| match error {
+            VirtualMachineError::InconsistentAutoDeduction(values) => assert_eq!(
+                *values,
+                (
+                    BuiltinName::bitwise,
+                    crate::Felt252::from(u32::MAX ^ 9).into(),
+                    Some(crate::Felt252::from(77u32).into())
+                )
+            ),
+            other => panic!("unexpected verification error {other:?}"),
+        };
+        check_error(vm.verify_auto_deductions().unwrap_err());
+        check_error(vm.complete_builtin_auto_deductions().unwrap_err());
+        assert!(vm.segments.memory.data[0][2..5]
+            .iter()
+            .all(MemoryCell::is_none));
+        vm.segments.memory.data[0][8] = MemoryCell::NONE;
+        vm.complete_builtin_auto_deductions().unwrap();
+        for (offset, value) in [
+            (2, 1u32),
+            (3, 6),
+            (4, 7),
+            (7, 9),
+            (8, u32::MAX ^ 9),
+            (9, u32::MAX),
+        ] {
+            assert_eq!(
+                vm.segments
+                    .memory
+                    .get_integer((0, offset).into())
+                    .unwrap()
+                    .as_ref(),
+                &crate::Felt252::from(value),
+                "output cell {offset}"
+            );
+        }
+        vm.verify_auto_deductions().unwrap();
+    }
 
     #[test]
     fn get_n_input_cells_bitwise() {

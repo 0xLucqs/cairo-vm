@@ -12,6 +12,7 @@ use num_bigint::{BigInt, BigUint, RandBigInt, ToBigInt};
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 use rand::{rngs::SmallRng, SeedableRng};
+use ruint::aliases::U256;
 use starknet_types_core::felt::NonZeroFelt;
 use std::ops::Shr;
 
@@ -25,6 +26,57 @@ lazy_static! {
 }
 
 pub const STWO_PRIME: u32 = (1 << 31) - 1;
+
+const SMALL_FELT_LOW_FACTOR: u64 = 32;
+const SMALL_FELT_HIGH_FACTOR: u64 = 544;
+const SMALL_FELT_POSITIVE_HIGH: u64 = 0x0800000000000010;
+
+/// For Cairo's prime and R=2^256, R = -544*2^192 - 32 (mod p). Small u32
+/// values therefore have a directly computable, canonical Montgomery representation.
+#[inline]
+pub(crate) fn felt_from_u32(value: u32) -> Felt252 {
+    if value == 0 {
+        return Felt252::ZERO;
+    }
+    let value = u64::from(value);
+    Felt252::from_raw([
+        SMALL_FELT_POSITIVE_HIGH - SMALL_FELT_HIGH_FACTOR * value,
+        u64::MAX,
+        u64::MAX,
+        1u64.wrapping_sub(SMALL_FELT_LOW_FACTOR * value),
+    ])
+}
+
+/// Recognizes canonical field encodings with a signed u32 magnitude. Unknown and
+/// noncanonical encodings must use the ordinary field conversion.
+#[inline]
+pub(crate) fn small_signed_felt(value: &Felt252) -> Option<i64> {
+    let raw = value.to_raw();
+    if raw == [0; 4] {
+        return Some(0);
+    }
+    if raw[1] == u64::MAX && raw[2] == u64::MAX {
+        let candidate = 1u64.wrapping_sub(raw[3]) / SMALL_FELT_LOW_FACTOR;
+        let candidate = u32::try_from(candidate).ok()?;
+        if felt_from_u32(candidate).to_raw() == raw {
+            return Some(i64::from(candidate));
+        }
+    } else if raw[1] == 0 && raw[2] == 0 {
+        let candidate = u32::try_from(raw[3] / SMALL_FELT_LOW_FACTOR).ok()?;
+        let magnitude = u64::from(candidate);
+        if raw
+            == [
+                SMALL_FELT_HIGH_FACTOR * magnitude,
+                0,
+                0,
+                SMALL_FELT_LOW_FACTOR * magnitude,
+            ]
+        {
+            return Some(-i64::from(candidate));
+        }
+    }
+    None
+}
 
 /// Packs a QM31 element into a Felt252, canonicalizing M31 coordinates.
 /// Lambdaworks' Mersenne31 arithmetic can represent zero as STWO_PRIME
@@ -211,15 +263,20 @@ fn igcdex(num_a: &BigInt, num_b: &BigInt) -> (BigInt, BigInt, BigInt) {
 
 ///Finds a nonnegative integer x < p such that (m * x) % p == n.
 pub fn div_mod(n: &BigInt, m: &BigInt, p: &BigInt) -> Result<BigInt, MathError> {
-    let (a, _, c) = igcdex(m, p);
-    if !c.is_one() {
-        return Err(MathError::DivModIgcdexNotZero(Box::new((
-            n.clone(),
-            m.clone(),
-            p.clone(),
-        ))));
+    let inverse = if (2..=256).contains(&p.bits()) {
+        // Reduce first: Cairo hints can pack signed denominators wider than their modulus.
+        let modulus = U256::from_limbs_slice(&p.magnitude().to_u64_digits());
+        let residue = m.magnitude() % p.magnitude();
+        let denominator = U256::from_limbs_slice(&residue.to_u64_digits());
+        denominator
+            .inv_mod(modulus)
+            .map(|inv| BigInt::from_bytes_le(m.sign(), &inv.to_le_bytes::<32>()))
+    } else {
+        let (a, _, gcd) = igcdex(m, p);
+        gcd.is_one().then_some(a)
     }
-    Ok((n * a).mod_floor(p))
+    .ok_or_else(|| MathError::DivModIgcdexNotZero(Box::new((n.clone(), m.clone(), p.clone()))))?;
+    Ok((n * inverse).mod_floor(p))
 }
 
 pub(crate) fn div_mod_unsigned(
@@ -426,6 +483,119 @@ mod tests {
 
     // Only used in proptest for now
     use num_bigint::Sign;
+
+    proptest! {
+        #[test]
+        fn small_felt_conversion_matches_field_library(value in any::<u32>()) {
+            let expected = Felt252::from(value);
+            prop_assert_eq!(felt_from_u32(value).to_raw(), expected.to_raw());
+            prop_assert_eq!(small_signed_felt(&expected), Some(i64::from(value)));
+            prop_assert_eq!(small_signed_felt(&-expected), Some(-i64::from(value)));
+        }
+
+        #[test]
+        fn small_felt_recognition_checks_all_limbs(raw in any::<[u64; 4]>()) {
+            let value = Felt252::from_raw(raw);
+            if let Some(signed) = small_signed_felt(&value) {
+                prop_assert_eq!(Felt252::from(signed).to_raw(), raw);
+            }
+        }
+    }
+
+    #[test]
+    fn small_felt_boundaries_and_corrupted_encodings() {
+        for value in [0, 1, 2, 31, 32, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
+            let expected = Felt252::from(value);
+            assert_eq!(felt_from_u32(value).to_raw(), expected.to_raw());
+            for negative in [false, true] {
+                let felt = if negative { -expected } else { expected };
+                let signed = if negative {
+                    -i64::from(value)
+                } else {
+                    i64::from(value)
+                };
+                assert_eq!(small_signed_felt(&felt), Some(signed));
+                for limb in 0..4 {
+                    let mut corrupted = felt.to_raw();
+                    corrupted[limb] ^= 1 << 47;
+                    if let Some(actual) = small_signed_felt(&Felt252::from_raw(corrupted)) {
+                        assert_eq!(Felt252::from(actual).to_raw(), corrupted);
+                    }
+                }
+            }
+        }
+        let wide = Felt252::from(u64::from(u32::MAX) + 1);
+        assert_eq!(small_signed_felt(&wide), None);
+        assert_eq!(small_signed_felt(&-wide), None);
+    }
+
+    fn check_div_mod_against_egcd(n: BigInt, m: BigInt, p: BigInt) {
+        let (inverse, _, gcd) = igcdex(&m, &p);
+        let expected = if gcd.is_one() {
+            Ok((&n * inverse).mod_floor(&p))
+        } else {
+            Err(MathError::DivModIgcdexNotZero(Box::new((
+                n.clone(),
+                m.clone(),
+                p.clone(),
+            ))))
+        };
+        assert_eq!(div_mod(&n, &m, &p), expected, "n={n}, m={m}, p={p}");
+    }
+
+    proptest! {
+        #[test]
+        fn div_mod_matches_egcd(
+            n in prop::collection::vec(any::<u8>(), 0..=96),
+            m in prop::collection::vec(any::<u8>(), 0..=65),
+            p in prop::collection::vec(any::<u8>(), 1..=34),
+        ) {
+            let p = BigInt::from_signed_bytes_le(&p);
+            prop_assume!(!p.is_zero());
+            check_div_mod_against_egcd(
+                BigInt::from_signed_bytes_le(&n),
+                BigInt::from_signed_bytes_le(&m),
+                p,
+            );
+        }
+    }
+
+    #[test]
+    fn div_mod_width_and_unit_boundaries() {
+        let limit: BigInt = BigInt::one() << 256;
+        let wide: BigInt = -(&limit * &limit + 3u32);
+        for modulus in [
+            1.into(),
+            2.into(),
+            6.into(),
+            &limit - 2,
+            &limit - 1,
+            limit.clone(),
+            &limit + 1,
+        ] {
+            for p in [modulus.clone(), -modulus] {
+                for m in [
+                    0.into(),
+                    1.into(),
+                    (-2).into(),
+                    p.clone(),
+                    &p - 1u32,
+                    wide.clone(),
+                ] {
+                    check_div_mod_against_egcd(wide.clone(), m.clone(), p.clone());
+                    check_div_mod_against_egcd(-&wide, m, p.clone());
+                }
+            }
+        }
+        for m in [0, -2, 2] {
+            check_div_mod_against_egcd(wide.clone(), m.into(), BigInt::zero());
+        }
+        for m in [-1, 1] {
+            assert!(
+                std::panic::catch_unwind(|| div_mod(&wide, &m.into(), &BigInt::zero())).is_err()
+            );
+        }
+    }
 
     #[test]
     fn calculate_divmod_a() {

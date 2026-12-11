@@ -1,5 +1,3 @@
-use std::ops::Shl;
-
 pub const IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
@@ -17,23 +15,19 @@ const SIGMA: [[usize; 16]; 10] = [
     [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
 ];
 
-fn right_rot(value: u32, n: u32) -> u32 {
-    (value >> n) | ((value & (1_u32.shl(n) - 1)) << (32 - n))
-}
-
 fn mix(a: u32, b: u32, c: u32, d: u32, m0: u32, m1: u32) -> (u32, u32, u32, u32) {
     let a = a.wrapping_add(b).wrapping_add(m0);
-    let d = right_rot(d ^ a, 16);
+    let d = (d ^ a).rotate_right(16);
     let c = c.wrapping_add(d);
-    let b = right_rot(b ^ c, 12);
+    let b = (b ^ c).rotate_right(12);
     let a = a.wrapping_add(b).wrapping_add(m1);
-    let d = right_rot(d ^ a, 8);
+    let d = (d ^ a).rotate_right(8);
     let c = c.wrapping_add(d);
-    let b = right_rot(b ^ c, 7);
+    let b = (b ^ c).rotate_right(7);
     (a, b, c, d)
 }
 
-fn blake_round(mut state: Vec<u32>, message: &[u32; 16], sigma: [usize; 16]) -> Vec<u32> {
+fn blake_round(state: &mut [u32; 16], message: &[u32; 16], sigma: [usize; 16]) {
     (state[0], state[4], state[8], state[12]) = mix(
         state[0],
         state[4],
@@ -98,7 +92,6 @@ fn blake_round(mut state: Vec<u32>, message: &[u32; 16], sigma: [usize; 16]) -> 
         message[sigma[14]],
         message[sigma[15]],
     );
-    state
 }
 
 pub fn blake2s_compress(
@@ -109,27 +102,48 @@ pub fn blake2s_compress(
     f0: u32,
     f1: u32,
 ) -> Vec<u32> {
-    let mut state = h.to_vec();
-    state.extend(&IV[0..4]);
-    state.extend(&vec![
-        (IV[4] ^ t0),
-        (IV[5] ^ t1),
-        (IV[6] ^ f0),
-        (IV[7] ^ f1),
-    ]);
+    blake2s_compress_array(h, message, t0, t1, f0, f1).to_vec()
+}
+
+pub(crate) fn blake2s_compress_array(
+    h: &[u32; 8],
+    message: &[u32; 16],
+    t0: u32,
+    t1: u32,
+    f0: u32,
+    f1: u32,
+) -> [u32; 8] {
+    let mut state = [0; 16];
+    state[..8].copy_from_slice(h);
+    state[8..].copy_from_slice(&IV);
+    state[12] ^= t0;
+    state[13] ^= t1;
+    state[14] ^= f0;
+    state[15] ^= f1;
     for sigma_list in SIGMA {
-        state = blake_round(state, message, sigma_list);
+        blake_round(&mut state, message, sigma_list);
     }
-    let mut new_state = Vec::<u32>::new();
-    for i in 0..8 {
-        new_state.push(h[i] ^ state[i] ^ state[8 + i]);
-    }
-    new_state
+    std::array::from_fn(|i| h[i] ^ state[i] ^ state[8 + i])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blake2s_last_node_empty_message() {
+        let mut h = IV;
+        const SEQUENTIAL_256_BIT_PARAMETERS: u32 = 0x01010020;
+        h[0] ^= SEQUENTIAL_256_BIT_PARAMETERS;
+        // Independent vector: hashlib.blake2s(b"", last_node=True), as little-endian u32s.
+        assert_eq!(
+            blake2s_compress_array(&h, &[0; 16], 0, 0, u32::MAX, u32::MAX),
+            [
+                1007811620, 2223816253, 1081097289, 1745727406, 2876980172, 1236192525, 1883945947,
+                912039205
+            ]
+        );
+    }
 
     #[test]
     fn blake2s_compress_test_a() {

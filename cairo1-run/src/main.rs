@@ -1,9 +1,9 @@
-use cairo1_run::error::Error;
-use cairo1_run::{cairo_run_program, Cairo1RunConfig, FuncArg};
+use cairo1_run::{
+    cairo_run::cairo_run_program_for_file_output, error::Error, Cairo1RunConfig, FuncArg,
+};
 use cairo_lang_compiler::{
     compile_prepared_db, db::RootDatabase, project::setup_project, CompilerConfig,
 };
-use cairo_vm::cairo_run::{write_encoded_memory, write_encoded_trace};
 use cairo_vm::types::layout::CairoLayoutParams;
 use cairo_vm::vm::vm_core::DEFAULT_MAX_TRACEBACK_ENTRIES;
 use cairo_vm::{
@@ -171,10 +171,12 @@ fn run(args: impl Iterator<Item = String>) -> Result<Option<String>, Error> {
         }
     };
 
-    let (runner, _, serialized_output) = cairo_run_program(&sierra_program, cairo_run_config)?;
+    let (output, _, serialized_output) =
+        cairo_run_program_for_file_output(&sierra_program, cairo_run_config)?;
+    let runner = output.runner();
 
     if let Some(file_path) = args.air_public_input {
-        let json = runner.get_air_public_input()?.serialize_json()?;
+        let json = output.get_air_public_input()?.serialize_json()?;
         std::fs::write(file_path, json)?;
     }
 
@@ -212,20 +214,20 @@ fn run(args: impl Iterator<Item = String>) -> Result<Option<String>, Error> {
     }
 
     if let Some(trace_path) = args.trace_file {
-        let relocated_trace = runner
-            .relocated_trace
+        let trace = output
+            .trace_file()
             .ok_or(Error::Trace(TraceError::TraceNotRelocated))?;
         let trace_file = std::fs::File::create(trace_path)?;
         let mut trace_writer = io::BufWriter::with_capacity(3 * 1024 * 1024, trace_file);
 
-        write_encoded_trace(&relocated_trace, &mut trace_writer)?;
+        trace_writer = trace.write_to(trace_writer)?;
         trace_writer.flush()?;
     }
     if let Some(memory_path) = args.memory_file {
         let memory_file = std::fs::File::create(memory_path)?;
         let mut memory_writer = io::BufWriter::with_capacity(5 * 1024 * 1024, memory_file);
 
-        write_encoded_memory(&runner.relocated_memory, &mut memory_writer)?;
+        output.write_memory_buffered(&mut memory_writer)?;
         memory_writer.flush()?;
     }
 

@@ -188,6 +188,10 @@ impl BuiltinHintProcessor {
 }
 
 impl HintProcessorLogic for BuiltinHintProcessor {
+    fn supports_builtin_squash_dict(&self) -> bool {
+        self.extra_hints.is_empty()
+    }
+
     fn execute_hint(
         &mut self,
         vm: &mut VirtualMachine,
@@ -1038,6 +1042,12 @@ impl HintProcessorLogic for BuiltinHintProcessor {
 }
 
 impl ResourceTracker for BuiltinHintProcessor {
+    fn allows_unmetered_blocks(&self) -> bool {
+        // The built-in handlers use write-once VM memory. An extra hint can replace the
+        // whole machine, reset access bits, or change already decoded program memory.
+        self.extra_hints.is_empty() && self.run_resources.get_n_steps().is_none()
+    }
+
     fn consume_step(&mut self) {
         self.run_resources.consume_step();
     }

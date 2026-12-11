@@ -54,12 +54,18 @@ pub fn squash_dict_inner_first_iteration(
     let range_check_ptr = get_ptr_from_var_name("range_check_ptr", vm, ids_data, ap_tracking)?;
     let access_indices = get_access_indices(exec_scopes)?;
     //Get current_indices from access_indices
-    let mut current_access_indices = access_indices
+    let indices = access_indices
         .get(&key)
-        .ok_or_else(|| HintError::NoKeyInAccessIndices(Box::new(key)))?
-        .clone();
-    current_access_indices.sort();
-    current_access_indices.reverse();
+        .ok_or_else(|| HintError::NoKeyInAccessIndices(Box::new(key)))?;
+    // squash_dict builds these lists chronologically. Custom hints can supply any order.
+    let mut current_access_indices = if indices.iter().map(Felt252::to_be_digits).is_sorted() {
+        indices.iter().rev().copied().collect()
+    } else {
+        let mut sorted = indices.clone();
+        sorted.sort();
+        sorted.reverse();
+        sorted
+    };
     //Get current_access_index
     let first_val = current_access_indices
         .pop()
@@ -280,7 +286,8 @@ pub fn squash_dict(
     }
     //Descending list of keys.
     let mut keys: Vec<Felt252> = access_indices.keys().cloned().collect();
-    keys.sort();
+    // Comparing Felts directly converts both operands out of Montgomery form each time.
+    keys.sort_by_cached_key(Felt252::to_be_digits);
     keys.reverse();
     //Are the keys used bigger than the range_check bound.
     let big_keys = if keys[0] >= range_check_bound {
@@ -329,18 +336,15 @@ mod tests {
     const SQUASH_DICT_INNER_LEN_KEYS: &str = "assert len(keys) == 0";
     const SQUASH_DICT_INNER_NEXT_KEY: &str = "assert len(keys) > 0, 'No keys left but remaining_accesses > 0.'\nids.next_key = key = keys.pop()";
     const SQUASH_DICT: &str ="dict_access_size = ids.DictAccess.SIZE\naddress = ids.dict_accesses.address_\nassert ids.ptr_diff % dict_access_size == 0, \\\n    'Accesses array size must be divisible by DictAccess.SIZE'\nn_accesses = ids.n_accesses\nif '__squash_dict_max_size' in globals():\n    assert n_accesses <= __squash_dict_max_size, \\\n        f'squash_dict() can only be used with n_accesses<={__squash_dict_max_size}. ' \\\n        f'Got: n_accesses={n_accesses}.'\n# A map from key to the list of indices accessing it.\naccess_indices = {}\nfor i in range(n_accesses):\n    key = memory[address + dict_access_size * i]\n    access_indices.setdefault(key, []).append(i)\n# Descending list of keys.\nkeys = sorted(access_indices.keys(), reverse=True)\n# Are the keys used bigger than range_check bound.\nids.big_keys = 1 if keys[0] >= range_check_builtin.bound else 0\nids.first_key = key = keys.pop()";
-    #[test]
-    fn squash_dict_inner_first_iteration_valid() {
+    #[rstest::rstest]
+    #[case([3, 7, 9, 10])]
+    #[case([9, 3, 10, 7])]
+    fn squash_dict_inner_first_iteration_valid(#[case] input: [u32; 4]) {
         let hint_code = SQUASH_DICT_INNER_FIRST_ITERATION;
         //Prepare scope variables
         let mut access_indices = HashMap::<Felt252, Vec<Felt252>>::new();
-        let current_accessed_indices = vec![
-            Felt252::from(9),
-            Felt252::from(3),
-            Felt252::from(10),
-            Felt252::from(7),
-        ];
-        access_indices.insert(Felt252::from(5), current_accessed_indices);
+        let current_accessed_indices = input.map(Felt252::from).to_vec();
+        access_indices.insert(Felt252::from(5), current_accessed_indices.clone());
         //Create vm
         let mut vm = vm!();
         //Store scope variables
@@ -370,6 +374,10 @@ mod tests {
         );
         //Check that current_access_index is now at range_check_ptr
         check_memory![vm.segments.memory, ((2, 0), 3)];
+        assert_eq!(
+            get_access_indices(&mut exec_scopes).unwrap()[&Felt252::from(5)],
+            current_accessed_indices
+        );
     }
 
     #[test]
@@ -868,6 +876,31 @@ mod tests {
         assert_eq!(*keys, vec![Felt252::from(2)]);
         //Check ids variables
         check_memory![vm.segments.memory, ((1, 1), 0), ((1, 2), 1)];
+    }
+
+    #[test]
+    fn squash_dict_orders_keys_across_field_limbs() {
+        let mut vm = vm_with_range_check!();
+        vm.run_context.fp = 5;
+        vm.segments = segments![((1, 0), (2, 0)), ((1, 3), 9), ((1, 4), 3), ((2, 0), 9)];
+        let middle_key = Felt252::from(u128::MAX) + Felt252::ONE;
+        vm.insert_value((2, 3).into(), Felt252::MAX).unwrap();
+        vm.insert_value((2, 6).into(), middle_key).unwrap();
+        let ids_data = ids_data![
+            "dict_accesses",
+            "big_keys",
+            "first_key",
+            "ptr_diff",
+            "n_accesses"
+        ];
+        let mut exec_scopes = ExecutionScopes::new();
+
+        run_hint!(vm, ids_data, SQUASH_DICT, &mut exec_scopes).unwrap();
+        check_memory![vm.segments.memory, ((1, 1), 1), ((1, 2), 9)];
+        assert_eq!(
+            exec_scopes.get_list_ref::<Felt252>("keys").unwrap(),
+            &[Felt252::MAX, middle_key]
+        );
     }
 
     #[test]

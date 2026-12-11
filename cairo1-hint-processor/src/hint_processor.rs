@@ -1296,6 +1296,12 @@ impl HintProcessorLogic for Cairo1HintProcessor {
 }
 
 impl ResourceTracker for Cairo1HintProcessor {
+    fn allows_unmetered_blocks(&self) -> bool {
+        // The stock CASM hints write through the VM's write-once memory APIs.
+        // They preserve decoded program words, access marks and range-check bounds.
+        self.run_resources.get_n_steps().is_none()
+    }
+
     fn consumed(&self) -> bool {
         self.run_resources.consumed()
     }

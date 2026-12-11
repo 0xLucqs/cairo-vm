@@ -7,6 +7,7 @@ use crate::vm::errors::runner_errors::RunnerError;
 use crate::vm::runners::cairo_pie::BuiltinAdditionalData;
 use crate::vm::vm_memory::memory::Memory;
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
+use crate::Felt252;
 use num_integer::{div_ceil, Integer};
 use starknet_types_core::hash::StarkHash;
 use std::cell::RefCell;
@@ -22,6 +23,9 @@ pub struct HashBuiltinRunner {
     // 1 at position 'n' means offset 'n' relative to base pointer
     // has been verified
     pub(self) verified_addresses: RefCell<Vec<bool>>,
+    // Keep repeated input pairs cheap across instances. Each output address must
+    // still be visited and added to the verified-address list for PIE export.
+    last_hash: RefCell<Option<([Felt252; 2], Felt252)>>,
 }
 
 impl HashBuiltinRunner {
@@ -31,6 +35,7 @@ impl HashBuiltinRunner {
             ratio,
             stop_ptr: None,
             verified_addresses: RefCell::new(Vec::new()),
+            last_hash: RefCell::new(None),
             included,
         }
     }
@@ -88,8 +93,15 @@ impl HashBuiltinRunner {
                     .resize(address.offset + 1, false);
             }
             self.verified_addresses.borrow_mut()[address.offset] = true;
-            //Compute pedersen Hash
+            let inputs = [*num_b, *num_a];
+            let mut last_hash = self.last_hash.borrow_mut();
+            if let Some((previous, hash)) = last_hash.as_ref() {
+                if *previous == inputs {
+                    return Ok(Some((*hash).into()));
+                }
+            }
             let result = starknet_types_core::hash::Pedersen::hash(num_b, num_a);
+            *last_hash = Some((inputs, result));
             return Ok(Some(MaybeRelocatable::from(result)));
         }
         Ok(None)
@@ -177,6 +189,33 @@ mod tests {
     use crate::{felt_hex, relocatable};
 
     use crate::vm::{errors::memory_errors::MemoryError, runners::builtin_runner::BuiltinRunner};
+
+    #[test]
+    fn repeated_input_pairs_verify_each_instance_and_preserve_input_order() {
+        let pairs = [(17u32, 29u32), (17, 29), (29, 17), (17, 29)];
+        let mut memory = Memory::new();
+        memory.data.push(Vec::new());
+        let builtin = HashBuiltinRunner::new(Some(10), true);
+        let mut verified = Vec::new();
+        for (i, (a, b)) in pairs.into_iter().enumerate() {
+            let offset = i * CELLS_PER_HASH as usize;
+            let (a, b) = (Felt252::from(a), Felt252::from(b));
+            memory.insert((0, offset).into(), a).unwrap();
+            memory.insert((0, offset + 1).into(), b).unwrap();
+            let output: Relocatable = (0, offset + 2).into();
+            let expected = starknet_types_core::hash::Pedersen::hash(&a, &b);
+            assert_eq!(
+                builtin.deduce_memory_cell(output, &memory),
+                Ok(Some(expected.into()))
+            );
+            assert_eq!(builtin.deduce_memory_cell(output, &memory), Ok(None));
+            verified.push(output);
+        }
+        assert_eq!(
+            builtin.get_additional_data(),
+            BuiltinAdditionalData::Hash(verified)
+        );
+    }
 
     #[test]
     fn get_used_instances() {

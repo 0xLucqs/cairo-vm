@@ -13,7 +13,7 @@ use crate::{
     types::builtin_name::BuiltinName,
     vm::{
         runners::builtin_runner::SegmentArenaBuiltinRunner,
-        trace::trace_entry::{relocate_trace_register, RelocatedTraceEntry},
+        trace::trace_entry::{RelocatedTraceEntry, TraceSummary},
     },
     Felt252,
 };
@@ -58,6 +58,8 @@ use super::{
 };
 use crate::types::instance_definitions::mod_instance_def::ModInstanceDef;
 use tracing::{info, trace};
+
+mod squash_dict;
 
 pub const ORDERED_BUILTIN_LIST: &[BuiltinName] = &[
     BuiltinName::output,
@@ -126,6 +128,14 @@ pub struct RunResources {
 /// For the general use case, the default implementation can be used, which ignores resource tracking altogether
 /// For an example on how to implement this trait for its intended purpose check out [BuiltinHintProcessor](cairo_vm::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor)
 pub trait ResourceTracker {
+    /// Enables compiled blocks for this invocation. An implementation opting in promises
+    /// an unlimited budget and side-effect-free step callbacks throughout the call. Its
+    /// hints must preserve initialized program words, decoded instructions, recorded
+    /// access bits and range-check bounds. Other processors retain per-instruction calls.
+    fn allows_unmetered_blocks(&self) -> bool {
+        false
+    }
+
     /// Returns true if there are no more steps left to run
     fn consumed(&self) -> bool {
         false
@@ -776,6 +786,7 @@ impl CairoRunner {
         &self.program.builtins
     }
 
+    #[inline(always)]
     pub fn run_until_pc(
         &mut self,
         address: Relocatable,
@@ -792,7 +803,33 @@ impl CairoRunner {
         );
         #[cfg(feature = "test_utils")]
         self.vm.execute_before_first_step(&hints.datas)?;
+        let mut blocks = hint_processor
+            .allows_unmetered_blocks()
+            .then(crate::vm::vm_core::BlockEngine::default);
+        #[cfg(feature = "test_utils")]
+        if self.vm.hooks.is_some() {
+            blocks = None;
+        }
+        let squash_loops = if blocks.is_some() && hint_processor.supports_builtin_squash_dict() {
+            squash_dict::SquashLoops::recognize(&self.vm, &hints, address)
+        } else {
+            squash_dict::SquashLoops::default()
+        };
         while self.vm.get_pc() != address && !hint_processor.consumed() {
+            if let Some(engine) = &mut blocks {
+                if engine.run(&mut self.vm, address, &hints)? {
+                    continue;
+                }
+                if squash_loops.try_run(&mut self.vm, &mut self.exec_scopes, &hints) {
+                    continue;
+                }
+            }
+            if self
+                .vm
+                .run_hint_free_region(address, &hints, hint_processor)?
+            {
+                continue;
+            }
             self.vm.step(
                 hint_processor,
                 &mut self.exec_scopes,
@@ -802,6 +839,10 @@ impl CairoRunner {
             )?;
 
             hint_processor.consume_step();
+            #[cfg(feature = "test_utils")]
+            if self.vm.hooks.is_some() {
+                blocks = None;
+            }
         }
 
         if self.vm.get_pc() != address {
@@ -827,6 +868,14 @@ impl CairoRunner {
                 .hints_ranges,
         );
 
+        let padding_pc = self.vm.get_pc();
+        let mut try_padding =
+            steps > 1 && self.is_proof_mode() && hints.range_for(padding_pc).is_none();
+        #[cfg(feature = "test_utils")]
+        {
+            try_padding &= self.vm.hooks.is_none();
+        }
+
         for remaining_steps in (1..=steps).rev() {
             if self.final_pc.as_ref() == Some(&self.vm.get_pc()) {
                 return Err(VirtualMachineError::EndOfProgram(remaining_steps));
@@ -839,6 +888,14 @@ impl CairoRunner {
                 #[cfg(feature = "test_utils")]
                 &self.program.constants,
             )?;
+
+            if try_padding {
+                try_padding = false;
+                if self.vm.get_pc() == padding_pc && self.vm.try_repeat_padding(remaining_steps - 1)
+                {
+                    break;
+                }
+            }
         }
 
         Ok(())
@@ -1009,23 +1066,23 @@ impl CairoRunner {
             return Err(TraceError::AlreadyRelocated);
         }
 
-        let trace = self
-            .vm
-            .trace
-            .as_ref()
-            .ok_or(TraceError::TraceNotEnabled)?
-            .iter();
+        let trace = self.vm.trace.as_mut().ok_or(TraceError::TraceNotEnabled)?;
         let mut relocated_trace = Vec::<RelocatedTraceEntry>::with_capacity(trace.len());
         let segment_1_base = relocation_table
             .get(1)
             .ok_or(TraceError::NoRelocationFound)?;
 
-        for entry in trace {
-            relocated_trace.push(RelocatedTraceEntry {
-                pc: relocate_trace_register(entry.pc, relocation_table)?,
-                ap: entry.ap + segment_1_base,
-                fp: entry.fp + segment_1_base,
-            })
+        let (prefix, repeated) = trace.parts();
+        for entry in prefix.iter() {
+            relocated_trace.push(RelocatedTraceEntry::relocate(
+                &entry,
+                relocation_table,
+                *segment_1_base,
+            )?);
+        }
+        if let Some((entry, count)) = repeated {
+            let entry = RelocatedTraceEntry::relocate(entry, relocation_table, *segment_1_base)?;
+            relocated_trace.resize(relocated_trace.len() + count, entry);
         }
         self.relocated_trace = Some(relocated_trace);
         Ok(())
@@ -1502,14 +1559,23 @@ impl CairoRunner {
     }
 
     pub fn get_air_public_input(&'_ self) -> Result<PublicInput<'_>, PublicInputError> {
-        PublicInput::new(
-            &self.relocated_memory,
+        self.get_air_public_input_with_trace(
+            self.relocated_trace.as_deref().map(TraceSummary::from),
+            |address| self.relocated_memory.get(address).copied(),
+        )
+    }
+
+    pub(crate) fn get_air_public_input_with_trace(
+        &self,
+        trace: Option<TraceSummary>,
+        memory_value: impl Fn(usize) -> Option<Option<Felt252>>,
+    ) -> Result<PublicInput<'_>, PublicInputError> {
+        PublicInput::new_with_trace_summary(
+            memory_value,
             self.layout.name.to_str(),
             &self.vm.get_public_memory_addresses()?,
             self.get_memory_segment_addresses()?,
-            self.relocated_trace
-                .as_ref()
-                .ok_or(PublicInputError::EmptyTrace)?,
+            trace.ok_or(PublicInputError::EmptyTrace)?,
             self.get_perm_range_check_limits()
                 .ok_or(PublicInputError::NoRangeCheckLimits)?,
         )
@@ -1679,6 +1745,9 @@ impl MulAssign<usize> for ExecutionResources {
         }
     }
 }
+
+#[cfg(test)]
+mod padding_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4210,8 +4279,9 @@ mod tests {
 
         cairo_runner.vm.segments.memory.data = vec![
             vec![
-                MemoryCell::new(Felt252::from(0x8000_8023_8012u64).into()),
-                MemoryCell::new(Felt252::from(0xBFFF_8000_0620u64).into()),
+                // [ap] = [ap + 35] + 0.
+                MemoryCell::new(Felt252::from(0x4024_8001_8023_8000u64).into()),
+                MemoryCell::new(Felt252::from(0).into()),
                 MemoryCell::new(Felt252::from(0x8FFF_8000_0750u64).into()),
             ],
             vec![MemoryCell::new((0isize, 0usize).into()); 128 * 1024],
@@ -4249,7 +4319,7 @@ mod tests {
         let program = program!();
 
         let mut cairo_runner = cairo_runner!(program);
-        cairo_runner.vm.trace = Some(vec![]);
+        cairo_runner.vm.trace = Some(vec![].into());
 
         assert_matches!(cairo_runner.check_range_check_usage(), Ok(()));
     }
@@ -4266,11 +4336,14 @@ mod tests {
         cairo_runner.vm.segments.memory.data = vec![vec![MemoryCell::new(mayberelocatable!(
             0x80FF_8000_0530u64
         ))]];
-        cairo_runner.vm.trace = Some(vec![TraceEntry {
-            pc: (0, 0).into(),
-            ap: 0,
-            fp: 0,
-        }]);
+        cairo_runner.vm.trace = Some(
+            vec![TraceEntry {
+                pc: (0, 0).into(),
+                ap: 0,
+                fp: 0,
+            }]
+            .into(),
+        );
 
         assert_matches!(cairo_runner.check_range_check_usage(), Ok(()));
     }
@@ -4287,11 +4360,14 @@ mod tests {
         cairo_runner.vm.segments.memory.data = vec![vec![MemoryCell::new(mayberelocatable!(
             0x80FF_8000_0530u64
         ))]];
-        cairo_runner.vm.trace = Some(vec![TraceEntry {
-            pc: (0, 0).into(),
-            ap: 0,
-            fp: 0,
-        }]);
+        cairo_runner.vm.trace = Some(
+            vec![TraceEntry {
+                pc: (0, 0).into(),
+                ap: 0,
+                fp: 0,
+            }]
+            .into(),
+        );
         cairo_runner.vm.segments.compute_effective_sizes();
 
         assert_matches!(
@@ -4332,7 +4408,7 @@ mod tests {
         let program = program![BuiltinName::range_check, BuiltinName::output];
         let mut cairo_runner = cairo_runner!(program);
         cairo_runner.vm.segments.segment_used_sizes = Some(vec![4]);
-        cairo_runner.vm.trace = Some(vec![]);
+        cairo_runner.vm.trace = Some(vec![].into());
         cairo_runner.layout.diluted_pool_instance_def = None;
 
         assert_matches!(cairo_runner.check_used_cells(), Ok(()));
@@ -4348,11 +4424,14 @@ mod tests {
         cairo_runner.vm.segments.memory.data = vec![vec![MemoryCell::new(mayberelocatable!(
             0x80FF_8000_0530u64
         ))]];
-        cairo_runner.vm.trace = Some(vec![TraceEntry {
-            pc: (0, 0).into(),
-            ap: 0,
-            fp: 0,
-        }]);
+        cairo_runner.vm.trace = Some(
+            vec![TraceEntry {
+                pc: (0, 0).into(),
+                ap: 0,
+                fp: 0,
+            }]
+            .into(),
+        );
         cairo_runner.vm.segments.compute_effective_sizes();
         assert_matches!(
             cairo_runner.check_used_cells(),
@@ -4384,7 +4463,7 @@ mod tests {
             builtin_runner
         }];
         cairo_runner.vm.segments.segment_used_sizes = Some(vec![4, 12]);
-        cairo_runner.vm.trace = Some(vec![]);
+        cairo_runner.vm.trace = Some(vec![].into());
 
         assert_matches!(
             cairo_runner.check_used_cells(),
@@ -4399,7 +4478,7 @@ mod tests {
         let program = program![BuiltinName::range_check, BuiltinName::output];
         let mut cairo_runner = cairo_runner!(program);
         cairo_runner.vm.segments.segment_used_sizes = Some(vec![4]);
-        cairo_runner.vm.trace = Some(vec![]);
+        cairo_runner.vm.trace = Some(vec![].into());
 
         assert_matches!(
             cairo_runner.check_used_cells(),

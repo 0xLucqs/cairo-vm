@@ -39,17 +39,19 @@ pub fn set_add(
 
     let range_limit = (set_end_ptr - set_ptr)?;
 
-    for i in 0..range_limit {
-        if vm.mem_eq(elm_ptr, (set_ptr + elm_size * i)?, elm_size) {
-            insert_value_from_var_name("index", Felt252::from(i), vm, ids_data, ap_tracking)?;
-            return insert_value_from_var_name(
-                "is_elm_in_set",
-                Felt252::ONE,
-                vm,
-                ids_data,
-                ap_tracking,
-            );
-        }
+    if let Some(i) = vm
+        .segments
+        .memory
+        .find_set_element(set_ptr, elm_ptr, elm_size, range_limit)?
+    {
+        insert_value_from_var_name("index", Felt252::from(i), vm, ids_data, ap_tracking)?;
+        return insert_value_from_var_name(
+            "is_elm_in_set",
+            Felt252::ONE,
+            vm,
+            ids_data,
+            ap_tracking,
+        );
     }
     insert_value_from_var_name("is_elm_in_set", Felt252::ZERO, vm, ids_data, ap_tracking)
 }

@@ -4,7 +4,7 @@ use crate::types::builtin_name::BuiltinName;
 use crate::vm::vm_memory::memory::MemoryCell;
 use crate::{
     hint_processor::{
-        builtin_hint_processor::blake2s_hash::blake2s_compress,
+        builtin_hint_processor::blake2s_hash::blake2s_compress_array,
         hint_processor_definition::HintProcessor,
     },
     typed_operations::{typed_add, typed_div, typed_mul, typed_sub},
@@ -19,7 +19,7 @@ use crate::{
     },
     vm::{
         context::run_context::RunContext,
-        decoding::decoder::decode_instruction,
+        decoding::decoder::{classify_instruction, decode_instruction},
         errors::{
             exec_scope_errors::ExecScopeError, memory_errors::MemoryError,
             vm_errors::VirtualMachineError,
@@ -27,7 +27,7 @@ use crate::{
         runners::builtin_runner::{
             BuiltinRunner, OutputBuiltinRunner, RangeCheckBuiltinRunner, SignatureBuiltinRunner,
         },
-        trace::trace_entry::TraceEntry,
+        trace::{trace_entry::TraceEntry, TraceStorage},
         vm_memory::memory_segments::MemorySegmentManager,
     },
 };
@@ -41,7 +41,15 @@ use super::errors::runner_errors::RunnerError;
 use super::runners::builtin_runner::{ModBuiltinRunner, RC_N_PARTS_STANDARD};
 use super::runners::cairo_pie::CairoPie;
 
+mod fast_execution;
+mod squash_rows;
+#[cfg(test)]
+pub(crate) use fast_execution::tests::assert_same_state;
+pub(crate) use fast_execution::BlockEngine;
+use fast_execution::{CachedCodeInstruction, CachedInstruction};
+
 pub const DEFAULT_MAX_TRACEBACK_ENTRIES: u32 = 20;
+const RELATIVE_JUMP_CACHE_SIZE: usize = 4;
 
 #[derive(PartialEq, Eq, Debug)]
 pub struct Operands {
@@ -135,14 +143,16 @@ pub struct VirtualMachine {
     pub simulated_builtin_runners: Vec<BuiltinRunner>,
     pub(crate) extended_resource_counter: HashMap<ExtendedExecutionResourceType, usize>,
     pub segments: MemorySegmentManager,
-    pub(crate) trace: Option<Vec<TraceEntry>>,
+    pub(crate) trace: Option<TraceStorage>,
     pub(crate) current_step: usize,
     pub(crate) rc_limits: Option<(isize, isize)>,
     skip_instruction_execution: bool,
     run_finished: bool,
     // This flag is a parallel to the one in `struct Cairo0RunConfig`.
     pub(crate) disable_trace_padding: bool,
-    instruction_cache: Vec<Option<Instruction>>,
+    instruction_cache: Vec<Option<CachedInstruction>>,
+    other_instruction_cache: Vec<Option<CachedCodeInstruction>>,
+    relative_jump_cache: [Option<(usize, Felt252, usize)>; RELATIVE_JUMP_CACHE_SIZE],
     #[cfg(feature = "test_utils")]
     pub(crate) hooks: Option<Box<dyn crate::vm::hooks::StepHooks>>,
     pub(crate) relocation_table: Option<Vec<usize>>,
@@ -164,7 +174,7 @@ impl VirtualMachine {
         };
 
         let trace = if config.trace_enabled {
-            Some(Vec::<TraceEntry>::new())
+            Some(TraceStorage::program())
         } else {
             None
         };
@@ -182,6 +192,8 @@ impl VirtualMachine {
             run_finished: false,
             disable_trace_padding: config.disable_trace_padding,
             instruction_cache: Vec::new(),
+            other_instruction_cache: Vec::new(),
+            relative_jump_cache: [None; RELATIVE_JUMP_CACHE_SIZE],
             #[cfg(feature = "test_utils")]
             hooks: None,
             relocation_table: None,
@@ -243,18 +255,35 @@ impl VirtualMachine {
             },
             PcUpdate::JumpRel => match &operands.res {
                 Some(res) => match res {
-                    MaybeRelocatable::Int(num_res) => (self.run_context.pc + num_res)?,
+                    MaybeRelocatable::Int(num_res) => self.relative_jump(num_res)?,
                     _ => return Err(VirtualMachineError::JumpRelNotInt),
                 },
                 None => return Err(VirtualMachineError::UnconstrainedResJumpRel),
             },
             PcUpdate::Jnz => match VirtualMachine::is_zero(&operands.dst) {
                 true => (self.run_context.pc + instruction.size())?,
-                false => (self.run_context.pc + &operands.op1)?,
+                false => match &operands.op1 {
+                    MaybeRelocatable::Int(offset) => self.relative_jump(offset)?,
+                    _ => (self.run_context.pc + &operands.op1)?,
+                },
             },
         };
         self.run_context.pc = new_pc;
         Ok(())
+    }
+
+    fn relative_jump(&mut self, offset: &Felt252) -> Result<Relocatable, MathError> {
+        let pc = self.run_context.pc;
+        let cached = &mut self.relative_jump_cache[pc.offset % RELATIVE_JUMP_CACHE_SIZE];
+        if let Some((source, displacement, target)) = cached {
+            if *source == pc.offset && displacement == offset {
+                return Ok((pc.segment_index, *target).into());
+            }
+        }
+        let target = (pc + offset)?;
+        // Cache the arithmetic result, keyed by the actual operands, even for dynamic jumps.
+        *cached = Some((pc.offset, *offset, target.offset));
+        Ok(target)
     }
 
     fn update_registers(
@@ -458,43 +487,19 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline(never)]
     fn run_instruction(&mut self, instruction: &Instruction) -> Result<(), VirtualMachineError> {
         let (operands, operands_addresses, deduced_operands) =
             self.compute_operands(instruction)?;
         self.insert_deduced_operands(deduced_operands, &operands, &operands_addresses)?;
         self.opcode_assertions(instruction, &operands)?;
 
-        if let Some(ref mut trace) = &mut self.trace {
-            trace.push(TraceEntry {
-                pc: self.run_context.pc,
-                ap: self.run_context.ap,
-                fp: self.run_context.fp,
-            });
-        }
-
-        // Update range check limits
-        const OFFSET_BITS: u32 = 16;
-        let (off0, off1, off2) = (
-            instruction.off0 + (1_isize << (OFFSET_BITS - 1)),
-            instruction.off1 + (1_isize << (OFFSET_BITS - 1)),
-            instruction.off2 + (1_isize << (OFFSET_BITS - 1)),
+        self.record_instruction(
+            instruction.off0,
+            instruction.off1,
+            instruction.off2,
+            &operands_addresses,
         );
-        let (min, max) = self.rc_limits.unwrap_or((off0, off0));
-        self.rc_limits = Some((
-            min.min(off0).min(off1).min(off2),
-            max.max(off0).max(off1).max(off2),
-        ));
-
-        self.segments
-            .memory
-            .mark_as_accessed(operands_addresses.dst_addr);
-        self.segments
-            .memory
-            .mark_as_accessed(operands_addresses.op0_addr);
-        self.segments
-            .memory
-            .mark_as_accessed(operands_addresses.op1_addr);
-        self.segments.memory.mark_as_accessed(self.run_context.pc);
 
         if instruction.opcode_extension == OpcodeExtension::Blake
             || instruction.opcode_extension == OpcodeExtension::BlakeFinalize
@@ -521,6 +526,57 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline(always)]
+    fn record_instruction(
+        &mut self,
+        off0: isize,
+        off1: isize,
+        off2: isize,
+        addresses: &OperandsAddresses,
+    ) {
+        Self::record_registers_and_offsets(
+            &self.run_context,
+            &mut self.trace,
+            &mut self.rc_limits,
+            off0,
+            off1,
+            off2,
+        );
+        self.segments.memory.mark_as_accessed(addresses.dst_addr);
+        self.segments.memory.mark_as_accessed(addresses.op0_addr);
+        self.segments.memory.mark_as_accessed(addresses.op1_addr);
+        self.segments.memory.mark_as_accessed(self.run_context.pc);
+    }
+
+    #[inline(always)]
+    fn record_registers_and_offsets(
+        context: &RunContext,
+        trace: &mut Option<TraceStorage>,
+        rc_limits: &mut Option<(isize, isize)>,
+        off0: isize,
+        off1: isize,
+        off2: isize,
+    ) {
+        if let Some(trace) = trace {
+            trace.push(TraceEntry {
+                pc: context.pc,
+                ap: context.ap,
+                fp: context.fp,
+            });
+        }
+        const OFFSET_BITS: u32 = 16;
+        let (off0, off1, off2) = (
+            off0 + (1isize << (OFFSET_BITS - 1)),
+            off1 + (1isize << (OFFSET_BITS - 1)),
+            off2 + (1isize << (OFFSET_BITS - 1)),
+        );
+        let (min, max) = rc_limits.unwrap_or((off0, off0));
+        *rc_limits = Some((
+            min.min(off0).min(off1).min(off2),
+            max.max(off0).max(off1).max(off2),
+        ));
+    }
+
     /// Executes a Blake2s or Blake2sLastBlock instruction.
     /// Expects operands to be RelocatableValue and to point to segments of memory.
     /// op0 is expected to point to a sequence of 8 u32 values (state).
@@ -539,35 +595,41 @@ impl VirtualMachine {
     ) -> Result<(), VirtualMachineError> {
         let counter = self.segments.memory.get_u32(operands_addresses.dst_addr)?;
 
-        let state: [u32; 8] = (self.get_u32_range(
-            self.segments
+        let state_address = self
+            .segments
+            .memory
+            .get_relocatable(operands_addresses.op0_addr)?;
+        let mut state = [0; 8];
+        for (i, word) in state.iter_mut().enumerate() {
+            *word = self
+                .segments
                 .memory
-                .get_relocatable(operands_addresses.op0_addr)?,
-            8,
-        )?)
-        .try_into()
-        .map_err(|_| VirtualMachineError::Blake2sInvalidOperand(0, 8))?;
+                .get_u32((state_address + i).map_err(MemoryError::Math)?)?;
+        }
 
-        let message: [u32; 16] = (self.get_u32_range(
-            self.segments
+        let message_address = self
+            .segments
+            .memory
+            .get_relocatable(operands_addresses.op1_addr)?;
+        let mut message = [0; 16];
+        for (i, word) in message.iter_mut().enumerate() {
+            *word = self
+                .segments
                 .memory
-                .get_relocatable(operands_addresses.op1_addr)?,
-            16,
-        )?)
-        .try_into()
-        .map_err(|_| VirtualMachineError::Blake2sInvalidOperand(1, 16))?;
+                .get_u32((message_address + i).map_err(MemoryError::Math)?)?;
+        }
 
         let f0 = if is_last_block { 0xffffffff } else { 0 };
 
         let ap = self.run_context.get_ap();
         let output_address = self.segments.memory.get_relocatable(ap)?;
 
-        let new_state = blake2s_compress(&state, &message, counter, 0, f0, 0);
+        let new_state = blake2s_compress_array(&state, &message, counter, 0, f0, 0);
 
         for (i, &val) in new_state.iter().enumerate() {
             self.segments.memory.insert_as_accessed(
                 (output_address + i)?,
-                MaybeRelocatable::Int(Felt252::from(val)),
+                MaybeRelocatable::Int(crate::math_utils::felt_from_u32(val)),
             )?;
         }
 
@@ -575,13 +637,20 @@ impl VirtualMachine {
     }
 
     fn decode_current_instruction(&self) -> Result<Instruction, VirtualMachineError> {
-        let instruction = self
+        let encoded_instruction = self
             .segments
             .memory
             .get_integer(self.run_context.pc)?
             .to_u128()
             .ok_or(VirtualMachineError::InvalidInstructionEncoding)?;
-        decode_instruction(instruction)
+        let instruction = decode_instruction(encoded_instruction)?;
+        classify_instruction(&instruction).ok_or_else(|| {
+            VirtualMachineError::GenericInstruction(Box::new((
+                self.run_context.pc,
+                encoded_instruction,
+            )))
+        })?;
+        Ok(instruction)
     }
 
     pub fn step_hint(
@@ -612,40 +681,49 @@ impl VirtualMachine {
     }
 
     pub fn step_instruction(&mut self) -> Result<(), VirtualMachineError> {
-        if self.run_context.pc.segment_index == 0 {
+        let program_segment = self.run_context.pc.segment_index == 0;
+        let instruction = if program_segment {
             // Run instructions from program segment, using instruction cache
             let pc = self.run_context.pc.offset;
 
-            if self.segments.memory.data[0].len() <= pc {
+            if self
+                .segments
+                .memory
+                .data
+                .first()
+                .is_none_or(|segment| pc >= segment.len())
+            {
                 return Err(MemoryError::UnknownMemoryCell(Box::new((0, pc).into())))?;
             }
 
-            let mut inst_cache = core::mem::take(&mut self.instruction_cache);
-            inst_cache.resize((pc + 1).max(inst_cache.len()), None);
-
-            let instruction = inst_cache.get_mut(pc).unwrap();
-            if instruction.is_none() {
-                *instruction = Some(self.decode_current_instruction()?);
+            match self.instruction_cache.get(pc).copied().flatten() {
+                Some(instruction) => instruction,
+                None => {
+                    let instruction = self
+                        .decode_current_instruction()
+                        .map(CachedInstruction::new)
+                        .inspect_err(|_| {
+                            self.instruction_cache.clear();
+                        })?;
+                    if pc >= self.instruction_cache.len() {
+                        self.instruction_cache.resize(pc + 1, None);
+                    }
+                    self.instruction_cache[pc] = Some(instruction);
+                    instruction
+                }
             }
-            let instruction = instruction.as_ref().unwrap();
-
-            if !self.skip_instruction_execution {
-                self.run_instruction(instruction)?;
-            } else {
-                self.run_context.pc += instruction.size();
-                self.skip_instruction_execution = false;
-            }
-            self.instruction_cache = inst_cache;
         } else {
-            // Run instructions from programs loaded in other segments, without instruction cache
-            let instruction = self.decode_current_instruction()?;
-
-            if !self.skip_instruction_execution {
-                self.run_instruction(&instruction)?;
-            } else {
-                self.run_context.pc += instruction.size();
-                self.skip_instruction_execution = false;
-            }
+            self.fetch_other_instruction()?
+        };
+        if self.skip_instruction_execution {
+            self.run_context.pc += instruction.size();
+            self.skip_instruction_execution = false;
+        } else {
+            self.run_cached_instruction(instruction).inspect_err(|_| {
+                if program_segment {
+                    self.instruction_cache.clear();
+                }
+            })?;
         }
         Ok(())
     }
@@ -802,37 +880,7 @@ impl VirtualMachine {
                 MemoryCell::NONE,
             );
 
-            let mut missing_values: Vec<(usize, MemoryCell)> = vec![];
-
-            for (offset, cell) in self.segments.memory.data[builtin_index].iter().enumerate() {
-                if let Some(deduced_memory_cell) = builtin
-                    .deduce_memory_cell(
-                        Relocatable::from((builtin_index as isize, offset)),
-                        &self.segments.memory,
-                    )
-                    .map_err(VirtualMachineError::RunnerError)?
-                {
-                    match cell.get_value() {
-                        Some(memory_value) => {
-                            // Checks that the value in the memory is correct.
-                            if memory_value != deduced_memory_cell {
-                                return Err(VirtualMachineError::InconsistentAutoDeduction(
-                                    Box::new((
-                                        builtin.name(),
-                                        deduced_memory_cell,
-                                        Some(memory_value),
-                                    )),
-                                ));
-                            }
-                        }
-                        None => {
-                            // Collect value to be stored in memory.
-                            missing_values.push((offset, MemoryCell::new(deduced_memory_cell)));
-                        }
-                    }
-                }
-            }
-
+            let missing_values = builtin.check_output_cells::<true>(&self.segments.memory)?;
             for (offset, value) in missing_values {
                 self.segments.memory.data[builtin_index][offset] = value;
             }
@@ -843,25 +891,7 @@ impl VirtualMachine {
     ///Makes sure that all assigned memory cells are consistent with their auto deduction rules.
     pub fn verify_auto_deductions(&self) -> Result<(), VirtualMachineError> {
         for builtin in self.builtin_runners.iter() {
-            let index: usize = builtin.base();
-            for (offset, value) in self.segments.memory.data[index].iter().enumerate() {
-                if let Some(deduced_memory_cell) = builtin
-                    .deduce_memory_cell(
-                        Relocatable::from((index as isize, offset)),
-                        &self.segments.memory,
-                    )
-                    .map_err(VirtualMachineError::RunnerError)?
-                {
-                    let value = value.get_value();
-                    if Some(&deduced_memory_cell) != value.as_ref() && value.is_some() {
-                        return Err(VirtualMachineError::InconsistentAutoDeduction(Box::new((
-                            builtin.name(),
-                            deduced_memory_cell,
-                            value,
-                        ))));
-                    }
-                }
-            }
+            builtin.check_output_cells::<false>(&self.segments.memory)?;
         }
         Ok(())
     }
@@ -1054,7 +1084,13 @@ impl VirtualMachine {
     ///
     /// [Use case](https://github.com/starkware-libs/cairo-lang/blob/master/src/starkware/starknet/core/os/contract_class/compiled_class.cairo#L244-L253)
     pub fn delete_unaccessed(&mut self, addr: Relocatable) -> Result<(), MemoryError> {
-        self.segments.memory.delete_unaccessed(addr)
+        self.segments.memory.delete_unaccessed(addr)?;
+        if addr.segment_index == 0 {
+            if let Some(instruction) = self.instruction_cache.get_mut(addr.offset) {
+                *instruction = None;
+            }
+        }
+        Ok(())
     }
 
     ///Writes data into the memory from address ptr and returns the first address after the data.
@@ -1457,13 +1493,15 @@ impl VirtualMachineBuilder {
             builtin_runners: self.builtin_runners,
             simulated_builtin_runners: Vec::new(),
             extended_resource_counter: HashMap::new(),
-            trace: self.trace,
+            trace: self.trace.map(Into::into),
             current_step: self.current_step,
             skip_instruction_execution: self.skip_instruction_execution,
             segments: self.segments,
             rc_limits: None,
             run_finished: self.run_finished,
             instruction_cache: Vec::new(),
+            other_instruction_cache: Vec::new(),
+            relative_jump_cache: [None; RELATIVE_JUMP_CACHE_SIZE],
             #[cfg(feature = "test_utils")]
             hooks: self.hooks,
             relocation_table: None,
@@ -1477,6 +1515,7 @@ impl VirtualMachineBuilder {
 mod tests {
     use super::*;
     use crate::felt_hex;
+    use crate::hint_processor::builtin_hint_processor::blake2s_hash::blake2s_compress;
     use crate::math_utils::STWO_PRIME;
     use crate::types::instruction::OpcodeExtension;
     use crate::types::layout_name::LayoutName;
@@ -1501,6 +1540,144 @@ mod tests {
     use std::collections::HashMap;
 
     use starknet_types_core::qm31::QM31;
+
+    #[test]
+    fn relative_jump_cache_matches_checked_arithmetic() {
+        let mut vm = vm!();
+        for _ in 0..2 {
+            for segment in [0, 1, -1] {
+                for source in [0, 1, 4, 17, usize::MAX] {
+                    for displacement in [
+                        Felt252::ZERO,
+                        Felt252::ONE,
+                        Felt252::MAX,
+                        -Felt252::from(17),
+                        Felt252::from(u64::MAX),
+                        Felt252::from(u64::MAX) + Felt252::ONE,
+                    ] {
+                        vm.run_context.pc = (segment, source).into();
+                        let expected = vm.run_context.pc + &displacement;
+                        for _ in 0..2 {
+                            assert_eq!(
+                                vm.relative_jump(&displacement),
+                                expected,
+                                "source={segment}:{source}, displacement={displacement}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relative_jump_cache_uses_current_segment_on_hit() {
+        let mut vm = vm!();
+        let displacement = -Felt252::from(3);
+        vm.set_pc((0, 7).into());
+        assert_eq!(vm.relative_jump(&displacement).unwrap(), (0, 4).into());
+        vm.set_pc((-1, 7).into());
+        assert_eq!(vm.relative_jump(&displacement).unwrap(), (-1, 4).into());
+    }
+
+    #[test]
+    fn cached_instruction_reuses_current_operands_and_records_trace() {
+        // [ap] = [ap - 1] + 1; ap++.
+        const ADD_ONE: u64 = 0x482480017fff8000;
+        let mut vm = vm!(true);
+        vm.segments = segments![((0, 0), ADD_ONE), ((0, 1), 1), ((1, 0), 0)];
+        run_context!(vm, 0, 1, 1);
+
+        for expected in 1..=32 {
+            vm.run_context.pc = (0, 0).into();
+            vm.step_instruction().unwrap();
+            assert_eq!(
+                vm.get_integer((1, expected).into()).unwrap().as_ref(),
+                &Felt252::from(expected)
+            );
+            assert_eq!(vm.current_step, expected);
+            assert_eq!(vm.get_pc(), (0, 2).into());
+            assert_eq!(vm.get_ap(), (1, expected + 1).into());
+            assert!(vm
+                .segments
+                .memory
+                .is_accessed(&(1, expected).into())
+                .unwrap());
+        }
+        assert_eq!(vm.trace.as_ref().unwrap().len(), 32);
+        assert_eq!(vm.instruction_cache.len(), 1);
+    }
+
+    #[test]
+    fn failed_instruction_can_be_replaced_before_retry() {
+        const MULTIPLY_ONE: u64 = 0x484480017fff8000;
+        const ADD_ONE: u64 = 0x482480017fff8000;
+        let mut vm = vm!();
+        vm.segments = segments![((0, 0), MULTIPLY_ONE), ((0, 1), 1)];
+        vm.segments.add();
+        run_context!(vm, 0, 1, 1);
+        assert!(vm.step_instruction().is_err());
+        assert!(vm.instruction_cache.is_empty());
+        vm.delete_unaccessed((0, 0).into()).unwrap();
+        vm.insert_value((0, 0).into(), ADD_ONE).unwrap();
+        vm.insert_value((1, 0).into(), 2).unwrap();
+        vm.step_instruction().unwrap();
+        assert_eq!(
+            vm.get_integer((1, 1).into()).unwrap().as_ref(),
+            &Felt252::from(3)
+        );
+    }
+
+    #[test]
+    fn skipped_instruction_can_be_replaced_before_execution() {
+        const MULTIPLY_ONE: u64 = 0x484480017fff8000;
+        const ADD_ONE: u64 = 0x482480017fff8000;
+        let mut vm = vm!();
+        vm.segments = segments![((0, 0), MULTIPLY_ONE), ((0, 1), 1), ((1, 0), 2)];
+        run_context!(vm, 0, 1, 1);
+        vm.skip_instruction_execution = true;
+        vm.step_instruction().unwrap();
+        assert_eq!(vm.current_step, 0);
+        assert!(!vm.skip_instruction_execution);
+        vm.delete_unaccessed((0, 0).into()).unwrap();
+        vm.insert_value((0, 0).into(), ADD_ONE).unwrap();
+        vm.run_context.pc = (0, 0).into();
+        vm.step_instruction().unwrap();
+        assert_eq!(
+            vm.get_integer((1, 1).into()).unwrap().as_ref(),
+            &Felt252::from(3)
+        );
+    }
+
+    #[test]
+    fn missing_program_instruction_returns_memory_error() {
+        let mut vm = vm!();
+        assert_matches!(vm.step_instruction(), Err(VirtualMachineError::Memory(MemoryError::UnknownMemoryCell(addr))) if *addr == (0, 0).into());
+        vm.segments.add();
+        vm.run_context.pc = (0, 1).into();
+        assert_matches!(vm.step_instruction(), Err(VirtualMachineError::Memory(MemoryError::UnknownMemoryCell(addr))) if *addr == (0, 1).into());
+    }
+
+    #[test]
+    fn decode_failure_clears_previously_cached_instructions() {
+        const ADD_ONE: u64 = 0x482480017fff8000;
+        const INVALID_OPCODE: u64 = 0x7000800080008000;
+        let mut vm = vm!();
+        vm.segments = segments![
+            ((0, 0), ADD_ONE),
+            ((0, 1), 1),
+            ((0, 2), INVALID_OPCODE),
+            ((1, 0), 0)
+        ];
+        run_context!(vm, 0, 1, 1);
+        vm.step_instruction().unwrap();
+        assert!(vm.instruction_cache[0].is_some());
+        assert_matches!(
+            vm.step_instruction(),
+            Err(VirtualMachineError::InvalidOpcode(7))
+        );
+        assert!(vm.instruction_cache.is_empty());
+    }
 
     #[test]
     fn update_fp_ap_plus2() {
@@ -3268,10 +3445,10 @@ mod tests {
     fn compute_jnz() {
         let instruction = Instruction {
             off0: 1,
-            off1: 1,
+            off1: -1,
             off2: 1,
             dst_register: Register::AP,
-            op0_register: Register::AP,
+            op0_register: Register::FP,
             op1_addr: Op1Addr::Imm,
             res: Res::Unconstrained,
             pc_update: PcUpdate::Jnz,
@@ -3282,8 +3459,9 @@ mod tests {
         };
 
         let mut vm = vm!();
+        vm.run_context.fp = 2;
         vm.segments = segments![
-            ((0, 0), 0x206800180018001_i64),
+            ((0, 0), 0x20680017fff8001_i64),
             ((1, 1), 0x4),
             ((0, 1), 0x4)
         ];
@@ -4598,6 +4776,38 @@ mod tests {
     }
 
     #[test]
+    fn decode_current_instruction_generic_instruction() {
+        let mut vm = vm!();
+        vm.segments = segments![((0, 0), ("0000800080008000", 16))];
+        let err = vm.decode_current_instruction().unwrap_err();
+        assert_matches!(
+            &err,
+            VirtualMachineError::GenericInstruction(bx)
+                if **bx == ((0, 0).into(), 0x8000_8000_8000)
+        );
+        assert_eq!(
+            err.to_string(),
+            "Unsupported generic instruction at pc 0:0: 0x800080008000"
+        );
+    }
+
+    #[test]
+    fn initialize_and_run_generic_instruction() {
+        let program = program!(
+            data = vec_data![(0x8000_8000_8000_i64), (2345108766317314046_i64)],
+            main = Some(0),
+        );
+        let mut hint_processor = BuiltinHintProcessor::new_empty();
+        let mut cairo_runner = cairo_runner!(program, LayoutName::all_cairo, false, true);
+        let end = cairo_runner.initialize(false).unwrap();
+        assert_matches!(
+            cairo_runner.run_until_pc(end, &mut hint_processor),
+            Err(VirtualMachineError::GenericInstruction(bx))
+                if *bx == ((0, 0).into(), 0x8000_8000_8000)
+        );
+    }
+
+    #[test]
     fn add_relocation_rule_test() {
         let mut vm = vm!();
 
@@ -5246,11 +5456,14 @@ mod tests {
         assert!(virtual_machine_from_builder.skip_instruction_execution,);
         assert_eq!(
             virtual_machine_from_builder.trace,
-            Some(vec![TraceEntry {
-                pc: (0, 1).into(),
-                ap: 1,
-                fp: 1,
-            }])
+            Some(
+                vec![TraceEntry {
+                    pc: (0, 1).into(),
+                    ap: 1,
+                    fp: 1,
+                }]
+                .into()
+            )
         );
         #[cfg(feature = "test_utils")]
         {

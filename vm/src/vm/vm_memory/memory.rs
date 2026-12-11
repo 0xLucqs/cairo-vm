@@ -17,6 +17,11 @@ pub struct ValidationRule(
     pub  Box<dyn Fn(&Memory, Relocatable) -> Result<Vec<Relocatable>, MemoryError>>,
 );
 
+struct SegmentValidation {
+    rule: ValidationRule,
+    builtin_range_check: bool,
+}
+
 /// [`MemoryCell`] represents an optimized storage layout for the VM memory.
 /// It's specified to have both size an alignment of 32 bytes to optimize cache access.
 /// Typical cache sizes are 64 bytes, a few cases might be 128 bytes, meaning 32 bytes aligned to
@@ -37,7 +42,7 @@ pub struct ValidationRule(
 /// `Felt252` values are stored in big-endian order to keep the flag bits free.
 /// `Relocatable` values are stored as native endian, with the 3rd word storing the segment index
 /// and the 4th word storing the offset.
-#[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd, Debug)]
+#[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd, Debug, Hash)]
 #[repr(align(32))]
 pub(crate) struct MemoryCell([u64; 4]);
 
@@ -69,6 +74,39 @@ impl MemoryCell {
 
     pub fn get_value(&self) -> Option<MaybeRelocatable> {
         self.is_some().then(|| (*self).into())
+    }
+
+    #[inline]
+    pub(crate) fn local_value(self) -> Option<Self> {
+        if self.is_none() || self.as_relocatable().is_some_and(|r| r.segment_index < 0) {
+            return None;
+        }
+        Some(self)
+    }
+
+    pub(crate) fn as_felt(&self) -> Option<Felt252> {
+        if self.0[0] & (Self::NONE_MASK | Self::RELOCATABLE_MASK) != 0 {
+            return None;
+        }
+        let mut value = self.0;
+        value[0] &= 0x0fffffffffffffff;
+        Some(Felt252::from_raw(value))
+    }
+
+    pub(crate) fn as_relocatable(&self) -> Option<Relocatable> {
+        if self.0[0] & (Self::NONE_MASK | Self::RELOCATABLE_MASK) != Self::RELOCATABLE_MASK {
+            return None;
+        }
+        Some((self.0[2] as usize as isize, self.0[3] as usize).into())
+    }
+
+    pub(crate) fn into_value_cell(mut self) -> Self {
+        if let Some(addr) = self.as_relocatable() {
+            return Self::new(addr.into());
+        }
+        // Match decoding and reinsertion even for public from_raw values with spare bits set.
+        self.0[0] &= 0x0fffffffffffffff;
+        self
     }
 }
 
@@ -157,7 +195,11 @@ impl AddressSet {
     }
 }
 
+mod set_index;
+use set_index::SetIndex;
+
 pub struct Memory {
+    set_index: Option<SetIndex>,
     pub(crate) data: Vec<Vec<MemoryCell>>,
     /// Temporary segments are used when it's necessary to write data, but we
     /// don't know yet where it will be located. These segments will eventually
@@ -169,18 +211,80 @@ pub struct Memory {
     // zero; that is, segment_index = -1 maps to key 0, -2 to key 1...
     pub(crate) relocation_rules: HashMap<usize, MaybeRelocatable>,
     pub validated_addresses: AddressSet,
-    validation_rules: Vec<Option<ValidationRule>>,
+    validation_rules: Vec<Option<SegmentValidation>>,
 }
 
 impl Memory {
     pub fn new() -> Memory {
         Memory {
+            set_index: None,
             data: Vec::new(),
             temp_data: Vec::new(),
             relocation_rules: HashMap::new(),
             validated_addresses: AddressSet::new(),
             validation_rules: Vec::with_capacity(7),
         }
+    }
+
+    /// Reads a packed value that needs no temporary-segment relocation.
+    #[inline(always)]
+    pub(crate) fn get_local_cell(&self, addr: Relocatable) -> Option<MemoryCell> {
+        self.get_cell(addr)?.local_value()
+    }
+
+    pub(crate) fn has_validation_rule(&self, segment: usize) -> bool {
+        self.validation_rules
+            .get(segment)
+            .is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn has_builtin_range_check_rule(&self, segment: usize) -> bool {
+        self.validation_rules
+            .get(segment)
+            .and_then(Option::as_ref)
+            .is_some_and(|validation| validation.builtin_range_check)
+    }
+
+    /// Disjoint segments for decoded stack operations. Validators can observe inserted cells.
+    #[inline]
+    pub(crate) fn program_and_unvalidated_stack(
+        &mut self,
+    ) -> Option<(&mut [MemoryCell], &mut Vec<MemoryCell>)> {
+        if self.has_validation_rule(1) {
+            return None;
+        }
+        let [program, stack, ..] = self.data.as_mut_slice() else {
+            return None;
+        };
+        Some((program, stack))
+    }
+
+    /// Appends directly only when no validation rule can observe intermediate writes.
+    #[inline]
+    pub(crate) fn try_append_execution(
+        &mut self,
+        offset: usize,
+        cells: &[MemoryCell],
+    ) -> Result<bool, MemoryError> {
+        const EXECUTION_SEGMENT: usize = 1;
+        if self
+            .validation_rules
+            .get(EXECUTION_SEGMENT)
+            .is_some_and(Option::is_some)
+        {
+            return Ok(false);
+        }
+        let Some(segment) = self.data.get_mut(EXECUTION_SEGMENT) else {
+            return Ok(false);
+        };
+        if segment.len() != offset {
+            return Ok(false);
+        }
+        segment
+            .try_reserve(cells.len())
+            .map_err(|_| MemoryError::VecCapacityExceeded)?;
+        segment.extend_from_slice(cells);
+        Ok(true)
     }
 
     fn get_segment(&mut self, key: Relocatable) -> Result<&mut Vec<MemoryCell>, MemoryError> {
@@ -209,31 +313,31 @@ impl Memory {
 
         //Check if the element is inserted next to the last one on the segment
         //Forgoing this check would allow data to be inserted in a different index
-        let (len, capacity) = (segment.len(), segment.capacity());
+        let len = segment.len();
         if len <= value_offset {
             let new_len = value_offset
                 .checked_add(1)
                 .ok_or(MemoryError::VecCapacityExceeded)?;
             segment
-                .try_reserve(new_len.saturating_sub(capacity))
+                .try_reserve(new_len - len)
                 .map_err(|_| MemoryError::VecCapacityExceeded)?;
-            segment.resize(new_len, MemoryCell::NONE);
-        }
-        // At this point there's *something* in there
-
-        match segment[value_offset].get_value() {
-            None => segment[value_offset] = MemoryCell::new(val),
-            Some(current_cell) => {
-                if current_cell != val {
-                    //Existing memory cannot be changed
-                    return Err(MemoryError::InconsistentMemory(Box::new((
-                        key,
-                        current_cell,
-                        val,
-                    ))));
+            segment.resize(value_offset, MemoryCell::NONE);
+            segment.push(MemoryCell::new(val));
+        } else {
+            match segment[value_offset].get_value() {
+                None => segment[value_offset] = MemoryCell::new(val),
+                Some(current_cell) => {
+                    if current_cell != val {
+                        //Existing memory cannot be changed
+                        return Err(MemoryError::InconsistentMemory(Box::new((
+                            key,
+                            current_cell,
+                            val,
+                        ))));
+                    }
                 }
             }
-        };
+        }
         self.validate_memory_cell(key)
     }
 
@@ -257,6 +361,7 @@ impl Memory {
     }
 
     /// Retrieve a value from memory (either normal or temporary) and apply relocation rules
+    #[inline(always)]
     pub(crate) fn get<'a, 'b: 'a, K: 'a>(&'b self, key: &'a K) -> Option<Cow<'b, MaybeRelocatable>>
     where
         Relocatable: TryFrom<&'a K>,
@@ -266,7 +371,10 @@ impl Memory {
             .get_segment_cells(relocatable.segment_index)?
             .get(relocatable.offset)?
             .get_value()?;
-        Some(Cow::Owned(self.relocate_value(&value).ok()?.into_owned()))
+        Some(Cow::Owned(match value {
+            MaybeRelocatable::Int(_) => value,
+            MaybeRelocatable::RelocatableValue(addr) => self.relocate_value(addr).ok()?,
+        }))
     }
 
     // Version of Memory.relocate_value() that doesn't require a self reference
@@ -454,7 +562,9 @@ impl Memory {
     /// Returns an Error if the value at the memory address is missing or not a u32.
     pub fn get_u32(&self, key: Relocatable) -> Result<u32, MemoryError> {
         let felt = self.get_integer(key)?.into_owned();
-        felt.to_u32()
+        crate::math_utils::small_signed_felt(&felt)
+            .map(|value| u32::try_from(value).ok())
+            .unwrap_or_else(|| felt.to_u32())
             .ok_or_else(|| MemoryError::Math(MathError::Felt252ToU32Conversion(Box::new(felt))))
     }
 
@@ -503,16 +613,41 @@ impl Memory {
     }
 
     pub fn add_validation_rule(&mut self, segment_index: usize, rule: ValidationRule) {
+        self.install_validation_rule(
+            segment_index,
+            SegmentValidation {
+                rule,
+                builtin_range_check: false,
+            },
+        );
+    }
+
+    pub(crate) fn add_builtin_range_check_rule(
+        &mut self,
+        segment_index: usize,
+        rule: ValidationRule,
+    ) {
+        self.install_validation_rule(
+            segment_index,
+            SegmentValidation {
+                rule,
+                builtin_range_check: true,
+            },
+        );
+    }
+
+    fn install_validation_rule(&mut self, segment_index: usize, validation: SegmentValidation) {
         if segment_index >= self.validation_rules.len() {
             // Fill gaps
             self.validation_rules
                 .resize_with(segment_index + 1, || None);
         }
-        self.validation_rules[segment_index] = Some(rule);
+        self.validation_rules[segment_index] = Some(validation);
     }
 
+    #[inline]
     fn validate_memory_cell(&mut self, addr: Relocatable) -> Result<(), MemoryError> {
-        if let Some(Some(rule)) = addr
+        if let Some(Some(SegmentValidation { rule, .. })) = addr
             .segment_index
             .to_usize()
             .and_then(|x| self.validation_rules.get(x))
@@ -531,7 +666,7 @@ impl Memory {
             if index >= self.data.len() {
                 continue;
             }
-            let Some(rule) = rule else {
+            let Some(SegmentValidation { rule, .. }) = rule else {
                 continue;
             };
             for offset in 0..self.data[index].len() {
@@ -800,7 +935,7 @@ pub(crate) trait RelocateValue<'a, Input: 'a, Output: 'a> {
 impl RelocateValue<'_, Relocatable, MaybeRelocatable> for Memory {
     // Inlining is load-bearing: without it, `Memory::get` pays a call and a 40-byte
     // struct-return copy on every read.
-    #[inline]
+    #[inline(always)]
     fn relocate_value(&self, addr: Relocatable) -> Result<MaybeRelocatable, MemoryError> {
         if addr.segment_index < 0 {
             // Adjust the segment index to begin at zero, as per the struct field's
@@ -1932,6 +2067,57 @@ mod memory_tests {
         let mut mem = memory![((0, 0), 1)];
         let err = mem.insert((0, usize::MAX >> 1).into(), Felt252::ONE);
         assert_eq!(err, Err(MemoryError::VecCapacityExceeded));
+    }
+
+    #[test]
+    fn append_and_sparse_insert_with_spare_capacity() {
+        let mut mem = Memory::new();
+        mem.data.push(Vec::with_capacity(8));
+        mem.insert((0, 0).into(), Felt252::ONE).unwrap();
+        let sparse_offset = mem.data[0].capacity() + 3;
+        mem.insert((0, sparse_offset).into(), Felt252::TWO).unwrap();
+        assert_eq!(mem.data[0].len(), sparse_offset + 1);
+        assert!(mem.data[0][1..sparse_offset]
+            .iter()
+            .all(MemoryCell::is_none));
+        assert_eq!(
+            mem.get_integer((0, sparse_offset).into()).unwrap().as_ref(),
+            &Felt252::TWO
+        );
+    }
+
+    #[test]
+    fn equal_reinsertion_preserves_accessed_flag() {
+        let mut mem = memory![((0, 0), 1)];
+        mem.mark_as_accessed((0, 0).into());
+        mem.insert((0, 0).into(), Felt252::ONE).unwrap();
+        assert!(mem.is_accessed(&(0, 0).into()).unwrap());
+        assert_matches!(
+            mem.insert((0, 0).into(), Felt252::TWO),
+            Err(MemoryError::InconsistentMemory(_))
+        );
+        assert!(mem.is_accessed(&(0, 0).into()).unwrap());
+    }
+
+    #[test]
+    fn appended_value_is_validated_after_writing() {
+        let mut mem = Memory::new();
+        mem.data.push(Vec::new());
+        mem.add_validation_rule(
+            0,
+            ValidationRule(Box::new(|memory, addr| {
+                assert_eq!(memory.get_integer(addr)?.as_ref(), &Felt252::ONE);
+                Err(MemoryError::ExpectedRelocatable(Box::new(addr)))
+            })),
+        );
+        assert_matches!(
+            mem.insert((0, 0).into(), Felt252::ONE),
+            Err(MemoryError::ExpectedRelocatable(_))
+        );
+        assert_eq!(
+            mem.get_integer((0, 0).into()).unwrap().as_ref(),
+            &Felt252::ONE
+        );
     }
 
     #[test]

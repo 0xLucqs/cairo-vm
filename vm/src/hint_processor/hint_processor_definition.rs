@@ -20,6 +20,12 @@ use crate::Felt252;
 use arbitrary::Arbitrary;
 
 pub trait HintProcessorLogic {
+    /// Opt in only when the two standard dictionary squash hints use their builtin
+    /// implementations and their bindings cannot be overridden during this run.
+    fn supports_builtin_squash_dict(&self) -> bool {
+        false
+    }
+
     // Executes the hint which's data is provided by a dynamic structure previously created by compile_hint
     // Note: the method used by the vm to execute hints is `execute_hint_extensive`, whose default implementation calls this method.
     fn execute_hint(

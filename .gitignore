@@ -15,6 +15,7 @@
 **/*.pie
 **/*.swp
 bench/results
+bench/__pycache__/
 .python-version
 cairo-vm-env/*
 cairo-vm-pypy-env/*

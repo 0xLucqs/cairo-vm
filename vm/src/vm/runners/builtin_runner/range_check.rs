@@ -119,7 +119,11 @@ impl<const N_PARTS: u64> RangeCheckBuiltinRunner<N_PARTS> {
                 }
             },
         ));
-        memory.add_validation_rule(self.base, rule);
+        if matches!(N_PARTS, RC_N_PARTS_STANDARD | RC_N_PARTS_96) {
+            memory.add_builtin_range_check_rule(self.base, rule);
+        } else {
+            memory.add_validation_rule(self.base, rule);
+        }
     }
 
     pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
@@ -185,6 +189,20 @@ mod tests {
         hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor,
         types::program::Program, utils::test_utils::*, vm::runners::builtin_runner::BuiltinRunner,
     };
+
+    #[test]
+    fn replacing_range_validation_also_replaces_its_squash_eligibility() {
+        let mut memory = Memory::new();
+        RangeCheckBuiltinRunner::<RC_N_PARTS_STANDARD>::new(None, true)
+            .add_validation_rule(&mut memory);
+        assert!(memory.has_builtin_range_check_rule(0));
+        memory.add_validation_rule(0, ValidationRule(Box::new(|_, addr| Ok(vec![addr]))));
+        assert!(!memory.has_builtin_range_check_rule(0));
+        RangeCheckBuiltinRunner::<RC_N_PARTS_96>::new(None, true).add_validation_rule(&mut memory);
+        assert!(memory.has_builtin_range_check_rule(0));
+        RangeCheckBuiltinRunner::<1>::new(None, true).add_validation_rule(&mut memory);
+        assert!(!memory.has_builtin_range_check_rule(0));
+    }
 
     #[test]
     fn get_used_instances() {

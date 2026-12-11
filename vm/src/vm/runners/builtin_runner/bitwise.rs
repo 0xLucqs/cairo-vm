@@ -1,9 +1,14 @@
 use crate::air_private_input::{PrivateInput, PrivateInputPair};
 
-use crate::Felt252;
+use crate::{
+    math_utils::{felt_from_u32, small_signed_felt},
+    Felt252,
+};
 use crate::{
     types::{
-        instance_definitions::bitwise_instance_def::{CELLS_PER_BITWISE, TOTAL_N_BITS},
+        instance_definitions::bitwise_instance_def::{
+            CELLS_PER_BITWISE, INPUT_CELLS_PER_BITWISE, TOTAL_N_BITS,
+        },
         relocatable::{MaybeRelocatable, Relocatable},
     },
     vm::{
@@ -12,6 +17,61 @@ use crate::{
     },
 };
 use num_integer::div_ceil;
+
+/// Canonical inputs for the three output cells of one bitwise instance.
+pub(super) enum BitwiseInputs {
+    Small(u32, u32),
+    Wide([u64; 4], [u64; 4]),
+}
+
+impl BitwiseInputs {
+    pub(super) fn read(memory: &Memory, base: Relocatable) -> Result<Option<Self>, RunnerError> {
+        let y_addr = (base + 1_usize)?;
+        let (Ok(x), Ok(y)) = (memory.get_integer(base), memory.get_integer(y_addr)) else {
+            return Ok(None);
+        };
+        let as_u32 = |f: &Felt252| u32::try_from(small_signed_felt(f)?).ok();
+        if let (Some(a), Some(b)) = (as_u32(&x), as_u32(&y)) {
+            return Ok(Some(Self::Small(a, b)));
+        }
+        let limbs = |addr, f: &Felt252| -> Result<[u64; 4], RunnerError> {
+            const LEADING_BITS: u64 = 0xf800000000000000;
+            let digits = f.to_le_digits();
+            if digits[3] & LEADING_BITS != 0 {
+                return Err(RunnerError::IntegerBiggerThanPowerOfTwo(Box::new((
+                    addr,
+                    TOTAL_N_BITS,
+                    *f,
+                ))));
+            }
+            Ok(digits)
+        };
+        Ok(Some(Self::Wide(limbs(base, &x)?, limbs(y_addr, &y)?)))
+    }
+
+    /// The output suffix contains AND, XOR, OR in that order.
+    pub(super) fn output(&self, index: usize) -> Felt252 {
+        #[inline]
+        fn apply(index: usize, x: u64, y: u64) -> u64 {
+            match index {
+                0 => x & y,
+                1 => x ^ y,
+                2 => x | y,
+                _ => unreachable!("a bitwise instance has three outputs"),
+            }
+        }
+        match self {
+            Self::Small(x, y) => felt_from_u32(apply(index, u64::from(*x), u64::from(*y)) as u32),
+            Self::Wide(x, y) => {
+                let mut bytes = [0; 32];
+                for ((dest, &a), &b) in bytes.chunks_exact_mut(8).zip(x).zip(y) {
+                    dest.copy_from_slice(&apply(index, a, b).to_le_bytes());
+                }
+                Felt252::from_bytes_le(&bytes)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct BitwiseBuiltinRunner {
@@ -57,54 +117,11 @@ impl BitwiseBuiltinRunner {
         memory: &Memory,
     ) -> Result<Option<MaybeRelocatable>, RunnerError> {
         let index = address.offset % CELLS_PER_BITWISE as usize;
-        if index <= 1 {
-            return Ok(None);
-        }
-        let x_addr = (address - index)?;
-        let y_addr = (x_addr + 1_usize)?;
-
-        let (Ok(num_x), Ok(num_y)) = (memory.get_integer(x_addr), memory.get_integer(y_addr))
-        else {
+        let Some(output) = index.checked_sub(INPUT_CELLS_PER_BITWISE as usize) else {
             return Ok(None);
         };
-
-        // NOTE: we could operate on bytes here, but it caused a 20% slowdown
-        // on several benchmarks.
-        let to_limbs = |x_addr, x: &Felt252| -> Result<[u64; 4], RunnerError> {
-            const LEADING_BITS: u64 = 0xf800000000000000;
-            let limbs = x.to_le_digits();
-            if limbs[3] & LEADING_BITS != 0 {
-                return Err(RunnerError::IntegerBiggerThanPowerOfTwo(Box::new((
-                    x_addr,
-                    TOTAL_N_BITS,
-                    *x,
-                ))));
-            }
-            Ok(limbs)
-        };
-        let (limbs_x, limbs_y) = (to_limbs(x_addr, &num_x)?, to_limbs(y_addr, &num_y)?);
-        let mut limbs_xy = [0u64; 4];
-        for (xy, (x, y)) in limbs_xy
-            .iter_mut()
-            .zip(limbs_x.into_iter().zip(limbs_y.into_iter()))
-        {
-            *xy = match index {
-                2 => x & y,
-                3 => x ^ y,
-                4 => x | y,
-                _ => {
-                    return Ok(None);
-                }
-            };
-        }
-        let mut bytes_xy = [0u8; 32];
-        bytes_xy[..8].copy_from_slice(limbs_xy[0].to_le_bytes().as_slice());
-        bytes_xy[8..16].copy_from_slice(limbs_xy[1].to_le_bytes().as_slice());
-        bytes_xy[16..24].copy_from_slice(limbs_xy[2].to_le_bytes().as_slice());
-        bytes_xy[24..].copy_from_slice(limbs_xy[3].to_le_bytes().as_slice());
-        Ok(Some(MaybeRelocatable::from(Felt252::from_bytes_le_slice(
-            &bytes_xy,
-        ))))
+        Ok(BitwiseInputs::read(memory, (address - index)?)?
+            .map(|inputs| inputs.output(output).into()))
     }
 
     pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
@@ -176,6 +193,42 @@ mod tests {
         hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor,
         types::program::Program, utils::test_utils::*,
     };
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn small_bitwise_instances_match_u32_operations(x in any::<u32>(), y in any::<u32>()) {
+            let mut memory = Memory::new();
+            memory.data.push(Vec::new());
+            memory.insert((0, 0).into(), x).unwrap();
+            memory.insert((0, 1).into(), y).unwrap();
+            let inputs = BitwiseInputs::read(&memory, (0, 0).into()).unwrap().unwrap();
+            prop_assert!(matches!(inputs, BitwiseInputs::Small(_, _)));
+            for (index, expected) in [x & y, x ^ y, x | y].into_iter().enumerate() {
+                prop_assert_eq!(inputs.output(index), Felt252::from(expected));
+            }
+        }
+
+        #[test]
+        fn bitwise_outputs_match_integer_operations(mut x in any::<[u8; 32]>(), mut y in any::<[u8; 32]>()) {
+            let high_mask = (1u8 << (TOTAL_N_BITS % 8)) - 1;
+            x[31] &= high_mask;
+            y[31] &= high_mask;
+            let x = Felt252::from_bytes_le(&x);
+            let y = Felt252::from_bytes_le(&y);
+            let mut memory = Memory::new();
+            memory.data.push(Vec::new());
+            memory.insert((0, 0).into(), x).unwrap();
+            memory.insert((0, 1).into(), y).unwrap();
+            let builtin = BitwiseBuiltinRunner::new(Some(8), true);
+            let (x_big, y_big) = (x.to_biguint(), y.to_biguint());
+            for index in 2..CELLS_PER_BITWISE as usize {
+                let expected = match index { 2 => &x_big & &y_big, 3 => &x_big ^ &y_big, 4 => &x_big | &y_big, _ => unreachable!() };
+                let actual = builtin.deduce_memory_cell((0, index).into(), &memory).unwrap();
+                prop_assert_eq!(actual, Some(MaybeRelocatable::Int(Felt252::from(expected))));
+            }
+        }
+    }
 
     #[test]
     fn get_used_instances() {

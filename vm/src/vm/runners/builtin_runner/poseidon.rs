@@ -1,3 +1,4 @@
+use super::instance_outputs::InstanceOutputs;
 use crate::air_private_input::{PrivateInput, PrivateInputPoseidonState};
 use crate::types::builtin_name::BuiltinName;
 use crate::types::instance_definitions::poseidon_instance_def::{
@@ -11,7 +12,7 @@ use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 use crate::Felt252;
 use num_integer::div_ceil;
 use starknet_types_core::hash::Poseidon;
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 #[derive(Debug, Clone)]
 pub struct PoseidonBuiltinRunner {
@@ -19,7 +20,7 @@ pub struct PoseidonBuiltinRunner {
     ratio: Option<u32>,
     pub(crate) stop_ptr: Option<usize>,
     pub(crate) included: bool,
-    cache: RefCell<HashMap<Relocatable, Felt252>>,
+    cache: RefCell<InstanceOutputs<3>>,
 }
 
 impl PoseidonBuiltinRunner {
@@ -29,7 +30,7 @@ impl PoseidonBuiltinRunner {
             ratio,
             stop_ptr: None,
             included,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::default(),
         }
     }
 
@@ -64,17 +65,16 @@ impl PoseidonBuiltinRunner {
         if index < INPUT_CELLS_PER_POSEIDON as usize {
             return Ok(None);
         }
-        if let Some(felt) = self.cache.borrow().get(&address) {
-            return Ok(Some(felt.into()));
+        let instance = address.offset / CELLS_PER_POSEIDON as usize;
+        let output = index - INPUT_CELLS_PER_POSEIDON as usize;
+        if let Some(values) = self.cache.borrow().get(address.segment_index, instance) {
+            return Ok(Some(values[output].into()));
         }
         let first_input_addr = (address - index)?;
-        let first_output_addr = (first_input_addr + INPUT_CELLS_PER_POSEIDON as usize)?;
-
-        let mut input_felts = vec![];
-
-        for i in 0..INPUT_CELLS_PER_POSEIDON as usize {
+        let mut state = [Felt252::ZERO; INPUT_CELLS_PER_POSEIDON as usize];
+        for (i, input) in state.iter_mut().enumerate() {
             let m_index = (first_input_addr + i)?;
-            let val = match memory.get(&m_index) {
+            *input = match memory.get(&m_index) {
                 Some(value) => *value
                     .get_int_ref()
                     .ok_or(RunnerError::BuiltinExpectedInteger(Box::new((
@@ -83,18 +83,12 @@ impl PoseidonBuiltinRunner {
                     ))))?,
                 _ => return Ok(None),
             };
-            input_felts.push(val)
         }
-        // n_input_cells is fixed to 3, so this try_into will never fail
-        let mut poseidon_state: [Felt252; 3] = input_felts.try_into().unwrap();
-        Poseidon::hades_permutation(&mut poseidon_state);
-        for (i, elem) in poseidon_state.iter().enumerate() {
-            self.cache
-                .borrow_mut()
-                .insert((first_output_addr + i)?, *elem);
-        }
-
-        Ok(self.cache.borrow().get(&address).map(|x| x.into()))
+        Poseidon::hades_permutation(&mut state);
+        self.cache
+            .borrow_mut()
+            .insert(address.segment_index, instance, state);
+        Ok(Some(state[output].into()))
     }
 
     pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {

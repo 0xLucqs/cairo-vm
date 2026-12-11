@@ -1,3 +1,8 @@
+mod trace_prefix;
+pub(crate) use trace_prefix::{ProgramRow, TracePrefix, TraceRows};
+mod trace_storage;
+pub(crate) use trace_storage::TraceStorage;
+
 pub mod trace_entry {
     use serde::{Deserialize, Serialize};
 
@@ -23,6 +28,34 @@ pub mod trace_entry {
         pub pc: usize,
         pub ap: usize,
         pub fp: usize,
+    }
+
+    impl RelocatedTraceEntry {
+        pub(crate) fn relocate(
+            entry: &TraceEntry,
+            relocation_table: &[usize],
+            execution_base: usize,
+        ) -> Result<Self, TraceError> {
+            Ok(Self {
+                pc: relocate_trace_register(entry.pc, relocation_table)?,
+                ap: entry.ap + execution_base,
+                fp: entry.fp + execution_base,
+            })
+        }
+    }
+
+    pub(crate) struct TraceSummary {
+        pub endpoints: Option<(RelocatedTraceEntry, RelocatedTraceEntry)>,
+        pub len: usize,
+    }
+
+    impl From<&[RelocatedTraceEntry]> for TraceSummary {
+        fn from(entries: &[RelocatedTraceEntry]) -> Self {
+            Self {
+                endpoints: entries.first().cloned().zip(entries.last().cloned()),
+                len: entries.len(),
+            }
+        }
     }
 
     pub fn relocate_trace_register(

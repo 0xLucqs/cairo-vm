@@ -19,6 +19,7 @@ test_utils = ["dep:arbitrary", "starknet-types-core/arbitrary", "starknet-types-
 [dependencies]
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 num-bigint = { workspace = true }
+ruint = { version = "=1.17.2", default-features = false }
 rand = { workspace = true }
 num-traits = { workspace = true }
 num-integer = { workspace = true }
@@ -53,6 +54,7 @@ rstest = { version = "0.17.0", default-features = false }
 iai-callgrind = "0.14.0"
 criterion = { version = "0.5.1", features = ["html_reports"] }
 proptest = "1.0.0"
+itertools = "0.11.0"
 mimalloc.workspace = true
 
 [[bench]]
@@ -63,6 +65,11 @@ harness = false
 [[bench]]
 path = "../bench/criterion_benchmark.rs"
 name = "criterion_benchmark"
+harness = false
+
+[[bench]]
+path = "../bench/execution_benchmark.rs"
+name = "execution_benchmark"
 harness = false
 
 [[example]]

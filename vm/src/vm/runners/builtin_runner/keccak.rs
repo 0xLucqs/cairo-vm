@@ -1,3 +1,4 @@
+use super::instance_outputs::InstanceOutputs;
 use crate::air_private_input::{PrivateInput, PrivateInputKeccakState};
 use crate::math_utils::safe_div_usize;
 use crate::types::builtin_name::BuiltinName;
@@ -11,12 +12,12 @@ use crate::vm::vm_memory::memory::Memory;
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 use crate::Felt252;
 use lazy_static::lazy_static;
-use num_bigint::BigUint;
 use num_integer::div_ceil;
-use std::{cell::RefCell, collections::HashMap};
+use std::cell::RefCell;
 
 const KECCAK_FELT_BYTE_SIZE: usize = 25; // 200 / 8
 const BITS: u32 = 200;
+const STATE_BYTES: usize = KECCAK_FELT_BYTE_SIZE * INPUT_CELLS_PER_KECCAK as usize;
 lazy_static! {
     static ref KECCAK_INPUT_MAX: Felt252 = Felt252::TWO.pow(BITS);
 }
@@ -27,7 +28,7 @@ pub struct KeccakBuiltinRunner {
     pub base: usize,
     pub(crate) stop_ptr: Option<usize>,
     pub(crate) included: bool,
-    cache: RefCell<HashMap<Relocatable, Felt252>>,
+    cache: RefCell<InstanceOutputs<{ INPUT_CELLS_PER_KECCAK as usize }>>,
 }
 
 impl KeccakBuiltinRunner {
@@ -37,7 +38,7 @@ impl KeccakBuiltinRunner {
             ratio,
             stop_ptr: None,
             included,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::default(),
         }
     }
 
@@ -70,58 +71,43 @@ impl KeccakBuiltinRunner {
         if index < INPUT_CELLS_PER_KECCAK as usize {
             return Ok(None);
         }
-        if let Some(felt) = self.cache.borrow().get(&address) {
-            return Ok(Some(felt.into()));
+        let instance = address.offset / CELLS_PER_KECCAK as usize;
+        let output = index - INPUT_CELLS_PER_KECCAK as usize;
+        if let Some(values) = self.cache.borrow().get(address.segment_index, instance) {
+            return Ok(Some(values[output].into()));
         }
-        let first_input_addr = (address - index)?;
-        let first_output_addr = (first_input_addr + INPUT_CELLS_PER_KECCAK as usize)?;
-
-        let mut input_felts = vec![];
-
-        for i in 0..INPUT_CELLS_PER_KECCAK as usize {
-            let m_index = (first_input_addr + i)?;
-            let val = match memory.get(&m_index) {
-                Some(value) => {
-                    let num = value
-                        .get_int_ref()
-                        .ok_or(RunnerError::BuiltinExpectedInteger(Box::new((
-                            BuiltinName::keccak,
-                            (first_input_addr + i)?,
-                        ))))?;
-                    if num >= &KECCAK_INPUT_MAX {
-                        return Err(RunnerError::IntegerBiggerThanPowerOfTwo(Box::new((
-                            (first_input_addr + i)?,
-                            BITS,
-                            *num,
-                        ))));
-                    }
-                    *num
-                }
-                _ => return Ok(None),
+        let first = (address - index)?;
+        let mut state = [0; STATE_BYTES];
+        for (i, chunk) in state.chunks_exact_mut(KECCAK_FELT_BYTE_SIZE).enumerate() {
+            let addr = (first + i)?;
+            let Some(cell) = memory.get(&addr) else {
+                return Ok(None);
             };
-            input_felts.push(val)
+            let felt = cell.get_int_ref().ok_or_else(|| {
+                RunnerError::BuiltinExpectedInteger(Box::new((BuiltinName::keccak, addr)))
+            })?;
+            if felt >= &KECCAK_INPUT_MAX {
+                return Err(RunnerError::IntegerBiggerThanPowerOfTwo(Box::new((
+                    addr, BITS, *felt,
+                ))));
+            }
+            chunk.copy_from_slice(&felt.to_bytes_le()[..KECCAK_FELT_BYTE_SIZE]);
         }
-        let input_message: Vec<u8> = input_felts
-            .iter()
-            .flat_map(|x| {
-                let mut bytes = x.to_bytes_le().to_vec();
-                bytes.resize(KECCAK_FELT_BYTE_SIZE, 0);
-                bytes
-            })
-            .collect();
-        let keccak_result = Self::keccak_f(&input_message)?;
 
-        let mut start_index = 0_usize;
-        for i in 0..INPUT_CELLS_PER_KECCAK {
-            let end_index = start_index + BITS as usize / 8;
-            self.cache.borrow_mut().insert((first_output_addr + i)?, {
-                let mut bytes = keccak_result[start_index..end_index].to_vec();
-                bytes.resize(32, 0);
-                Felt252::from_bytes_le_slice(&bytes)
-            });
-            start_index = end_index;
+        Self::keccak_f(&mut state);
+        let mut outputs = [Felt252::ZERO; INPUT_CELLS_PER_KECCAK as usize];
+        for (value, chunk) in outputs
+            .iter_mut()
+            .zip(state.chunks_exact(KECCAK_FELT_BYTE_SIZE))
+        {
+            let mut le = [0; 32];
+            le[..KECCAK_FELT_BYTE_SIZE].copy_from_slice(chunk);
+            *value = Felt252::from_bytes_le(&le);
         }
-        Ok(self.cache.borrow().get(&address).map(|x| x.into()))
+        self.cache
+            .borrow_mut()
+            .insert(address.segment_index, instance, outputs);
+        Ok(Some(outputs[output].into()))
     }
 
     pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
@@ -152,14 +138,15 @@ impl KeccakBuiltinRunner {
         safe_div_usize(262144_usize, diluted_n_bits as usize).unwrap_or(0)
     }
 
-    fn keccak_f(input_message: &[u8]) -> Result<Vec<u8>, RunnerError> {
-        let bigint = BigUint::from_bytes_le(input_message);
-        let mut keccak_input = bigint.to_u64_digits();
-        keccak_input.resize(25, 0);
-        // This unwrap wont fail as keccak_input's size is always 25
-        let mut keccak_input: [u64; 25] = keccak_input.try_into().unwrap();
-        keccak::f1600(&mut keccak_input);
-        Ok(keccak_input.iter().flat_map(|x| x.to_le_bytes()).collect())
+    fn keccak_f(state: &mut [u8; STATE_BYTES]) {
+        let mut lanes = [0u64; 25];
+        for (lane, chunk) in lanes.iter_mut().zip(state.chunks_exact(8)) {
+            *lane = u64::from_le_bytes(chunk.try_into().expect("a Keccak lane has eight bytes"));
+        }
+        keccak::f1600(&mut lanes);
+        for (chunk, lane) in state.chunks_exact_mut(8).zip(lanes) {
+            chunk.copy_from_slice(&lane.to_le_bytes());
+        }
     }
 
     pub fn air_private_input(&self, memory: &Memory) -> Vec<PrivateInput> {
@@ -556,8 +543,9 @@ mod tests {
     fn keccak_f() {
         let input_bytes = b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         let expected_output_bytes = b"\xf6\x98\x81\xe1\x00!\x1f.\xc4*\x8c\x0c\x7fF\xc8q8\xdf\xb9\xbe\x07H\xca7T1\xab\x16\x17\xa9\x11\xff-L\x87\xb2iY.\x96\x82x\xde\xbb\\up?uz:0\xee\x08\x1b\x15\xd6\n\xab\r\x0b\x87T:w\x0fH\xe7!f},\x08a\xe5\xbe8\x16\x13\x9a?\xad~<9\xf7\x03`\x8b\xd8\xa3F\x8aQ\xf9\n9\xcdD\xb7.X\xf7\x8e\x1f\x17\x9e \xe5i\x01rr\xdf\xaf\x99k\x9f\x8e\x84\\\xday`\xf1``\x02q+\x8e\xad\x96\xd8\xff\xff3<\xb6\x01o\xd7\xa6\x86\x9d\xea\xbc\xfb\x08\xe1\xa3\x1c\x06z\xab@\xa1\xc1\xb1xZ\x92\x96\xc0.\x01\x13g\x93\x87!\xa6\xa8z\x9c@\x0bY'\xe7\xa7Qr\xe5\xc1\xa3\xa6\x88H\xa5\xc0@9k:y\xd1Kw\xd5";
-        let output_bytes = KeccakBuiltinRunner::keccak_f(input_bytes);
-        assert_eq!(output_bytes, Ok(expected_output_bytes.to_vec()));
+        let mut state = *input_bytes;
+        KeccakBuiltinRunner::keccak_f(&mut state);
+        assert_eq!(&state, expected_output_bytes);
     }
 
     #[test]

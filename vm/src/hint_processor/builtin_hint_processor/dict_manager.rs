@@ -31,9 +31,9 @@ pub enum Dictionary {
 }
 
 impl Dictionary {
-    fn get(&mut self, key: &MaybeRelocatable) -> Option<&MaybeRelocatable> {
+    fn get_mut(&mut self, key: &MaybeRelocatable) -> Option<&mut MaybeRelocatable> {
         match self {
-            Self::SimpleDictionary(dict) => dict.get(key),
+            Self::SimpleDictionary(dict) => dict.get_mut(key),
             Self::DefaultDictionary {
                 dict,
                 default_value,
@@ -198,8 +198,15 @@ impl DictTracker {
     }
 
     pub fn get_value(&mut self, key: &MaybeRelocatable) -> Result<&MaybeRelocatable, HintError> {
+        Ok(self.get_value_mut(key)?)
+    }
+
+    pub(super) fn get_value_mut(
+        &mut self,
+        key: &MaybeRelocatable,
+    ) -> Result<&mut MaybeRelocatable, HintError> {
         self.data
-            .get(key)
+            .get_mut(key)
             .ok_or_else(|| HintError::NoValueForKey(Box::new(key.clone())))
     }
 
@@ -351,10 +358,10 @@ mod tests {
         let mut dictionary = Dictionary::SimpleDictionary(HashMap::new());
         dictionary.insert(&MaybeRelocatable::from(1), &MaybeRelocatable::from(2));
         assert_eq!(
-            dictionary.get(&MaybeRelocatable::from(1)),
+            dictionary.get_mut(&MaybeRelocatable::from(1)).as_deref(),
             Some(&MaybeRelocatable::from(2))
         );
-        assert_eq!(dictionary.get(&MaybeRelocatable::from(2)), None);
+        assert_eq!(dictionary.get_mut(&MaybeRelocatable::from(2)), None);
     }
 
     #[test]
@@ -365,11 +372,11 @@ mod tests {
         };
         dictionary.insert(&MaybeRelocatable::from(1), &MaybeRelocatable::from(2));
         assert_eq!(
-            dictionary.get(&MaybeRelocatable::from(1)),
+            dictionary.get_mut(&MaybeRelocatable::from(1)).as_deref(),
             Some(&MaybeRelocatable::from(2))
         );
         assert_eq!(
-            dictionary.get(&MaybeRelocatable::from(2)),
+            dictionary.get_mut(&MaybeRelocatable::from(2)).as_deref(),
             Some(&MaybeRelocatable::from(7))
         );
     }

@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 use cairo_vm::air_public_input::PublicInputError;
 use cairo_vm::cairo_run;
-use cairo_vm::cairo_run::{write_encoded_memory, write_encoded_trace, EncodeTraceError};
+#[cfg(test)]
+use cairo_vm::cairo_run::{write_encoded_memory, write_encoded_trace};
+use cairo_vm::cairo_run::{write_encoded_trace_buffered, CairoRunOutput, EncodeTraceError};
 use cairo_vm::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor;
 #[cfg(feature = "with_tracer")]
 use cairo_vm::serde::deserialize_program::DebugInfo;
@@ -140,6 +142,13 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let args = Args::try_parse_from(args)?;
 
     let trace_enabled = args.trace_file.is_some() || args.air_public_input.is_some();
+    #[cfg(not(feature = "with_tracer"))]
+    let file_export = true;
+    #[cfg(feature = "with_tracer")]
+    let file_export = !args.tracer;
+    let stream_trace = file_export && trace_enabled;
+    let memory_requested = args.memory_file.is_some() || args.air_public_input.is_some();
+    let stream_memory = file_export && memory_requested;
 
     let cairo_layout_params = match args.cairo_layout_params_file {
         Some(file) => Some(CairoLayoutParams::from_file(&file)?),
@@ -149,8 +158,8 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let cairo_run_config = cairo_run::Cairo0RunConfig {
         entrypoint: &args.entrypoint,
         trace_enabled,
-        relocate_mem: args.memory_file.is_some() || args.air_public_input.is_some(),
-        relocate_trace: trace_enabled,
+        relocate_mem: memory_requested && !stream_memory,
+        relocate_trace: trace_enabled && !stream_trace,
         layout: args.layout,
         proof_mode: args.proof_mode,
         fill_holes: args.fill_holes.unwrap_or(args.proof_mode),
@@ -161,7 +170,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         max_traceback_entries: DEFAULT_MAX_TRACEBACK_ENTRIES,
     };
 
-    let mut cairo_runner = match if args.run_from_cairo_pie {
+    let result = if args.run_from_cairo_pie {
         let pie = CairoPie::read_zip_file(&args.filename)?;
         let mut hint_processor = BuiltinHintProcessor::new(
             Default::default(),
@@ -172,8 +181,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         let program_content = std::fs::read(args.filename).map_err(Error::IO)?;
         let mut hint_processor = BuiltinHintProcessor::new_empty();
         cairo_run::cairo_run(&program_content, &cairo_run_config, &mut hint_processor)
-    } {
-        Ok(runner) => runner,
+    };
+    let mut output = match result
+        .and_then(|runner| Ok(CairoRunOutput::new(runner, stream_memory, stream_trace)?))
+    {
+        Ok(result) => result,
         Err(error) => {
             eprintln!("{error}");
             return Err(Error::Runner(error));
@@ -182,20 +194,24 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
     if args.print_output {
         let mut output_buffer = "Program Output:\n".to_string();
-        cairo_runner.vm.write_output(&mut output_buffer)?;
+        output.write_output(&mut output_buffer)?;
         print!("{output_buffer}");
     }
 
+    let cairo_runner = output.runner();
     if let Some(ref trace_path) = args.trace_file {
-        let relocated_trace = cairo_runner
-            .relocated_trace
-            .as_ref()
-            .ok_or(Error::Trace(TraceError::TraceNotRelocated))?;
-
+        let relocated = cairo_runner.relocated_trace.as_deref();
+        if output.trace_file().is_none() && relocated.is_none() {
+            return Err(Error::Trace(TraceError::TraceNotRelocated));
+        }
         let trace_file = std::fs::File::create(trace_path)?;
         let mut trace_writer = io::BufWriter::with_capacity(3 * 1024 * 1024, trace_file);
 
-        write_encoded_trace(relocated_trace, &mut trace_writer)?;
+        if let Some(trace) = output.trace_file() {
+            trace_writer = trace.write_to(trace_writer)?;
+        } else if let Some(trace) = relocated {
+            write_encoded_trace_buffered(trace, &mut trace_writer)?;
+        }
         trace_writer.flush()?;
     }
 
@@ -203,18 +219,18 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
         let memory_file = std::fs::File::create(memory_path)?;
         let mut memory_writer = io::BufWriter::with_capacity(5 * 1024 * 1024, memory_file);
 
-        write_encoded_memory(&cairo_runner.relocated_memory, &mut memory_writer)?;
+        output.write_memory_buffered(&mut memory_writer)?;
         memory_writer.flush()?;
     }
 
     if let Some(file_path) = args.air_public_input {
-        let json = cairo_runner.get_air_public_input()?.serialize_json()?;
+        let json = output.get_air_public_input()?.serialize_json()?;
         std::fs::write(file_path, json)?;
     }
 
     #[cfg(feature = "with_tracer")]
     if args.tracer {
-        start_tracer(&cairo_runner)?;
+        start_tracer(cairo_runner)?;
     }
 
     if let (Some(file_path), Some(ref trace_file), Some(ref memory_file)) =
