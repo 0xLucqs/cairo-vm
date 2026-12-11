@@ -229,8 +229,7 @@ impl VirtualMachine {
             }
             stack[fp - 6].mark_accessed();
             stack[fp - 1].mark_accessed();
-            let (min, max) = self.rc_limits.unwrap_or(OFFSET_LIMITS);
-            self.rc_limits = Some((min.min(OFFSET_LIMITS.0), max.max(OFFSET_LIMITS.1)));
+            self.record_offset_range(OFFSET_LIMITS);
             self.current_step += TRACE.len() * rows;
             self.run_context.ap += STACK_CELLS * rows;
             if rows == remaining.len() {

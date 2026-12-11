@@ -143,6 +143,7 @@ fn repeated_padding_preserves_partial_batches_and_write_failures() {
             (7, 3),
             (2 * BATCH_BYTES, 0),
             (3 * BATCH_BYTES, 8),
+            (BATCH_BYTES + 24, 24),
             (2 * BATCH_BYTES, BATCH_BYTES),
             (2 * BATCH_BYTES, 2 * BATCH_BYTES),
         ] {
@@ -161,7 +162,7 @@ fn repeated_padding_preserves_partial_batches_and_write_failures() {
             ] {
                 let expected = run(&dense, capacity, prefill, &actions, true, false);
                 let actual = run_with_writer(capacity, prefill, &actions, true, |writer| {
-                    write_trace_parts_buffered(&prefix, Clone::clone, Some(&repeated), writer)
+                    write_trace_parts_buffered(prefix.iter().cloned(), Some(&repeated), writer)
                 });
                 assert_eq!(actual, expected, "prefix_len={prefix_len}, capacity={capacity}, prefill={prefill}, actions={actions:?}");
             }

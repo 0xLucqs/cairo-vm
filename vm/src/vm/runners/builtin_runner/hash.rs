@@ -8,7 +8,7 @@ use crate::vm::runners::cairo_pie::BuiltinAdditionalData;
 use crate::vm::vm_memory::memory::Memory;
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 use crate::Felt252;
-use num_integer::{div_ceil, Integer};
+use num_integer::Integer;
 use starknet_types_core::hash::StarkHash;
 use std::cell::RefCell;
 
@@ -40,21 +40,7 @@ impl HashBuiltinRunner {
         }
     }
 
-    pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
-        self.base = segments.add().segment_index as usize // segments.add() always returns a positive index
-    }
-
-    pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
-        if self.included {
-            vec![MaybeRelocatable::from((self.base as isize, 0))]
-        } else {
-            vec![]
-        }
-    }
-
-    pub fn base(&self) -> usize {
-        self.base
-    }
+    standard_segment!(CELLS_PER_HASH);
 
     pub fn ratio(&self) -> Option<u32> {
         self.ratio
@@ -107,20 +93,6 @@ impl HashBuiltinRunner {
         Ok(None)
     }
 
-    pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
-        segments
-            .get_segment_used_size(self.base())
-            .ok_or(MemoryError::MissingSegmentUsedSizes)
-    }
-
-    pub fn get_used_instances(
-        &self,
-        segments: &MemorySegmentManager,
-    ) -> Result<usize, MemoryError> {
-        let used_cells = self.get_used_cells(segments)?;
-        Ok(div_ceil(used_cells, CELLS_PER_HASH as usize))
-    }
-
     pub fn get_additional_data(&self) -> BuiltinAdditionalData {
         let mut verified_addresses = Vec::new();
         for (offset, is_verified) in self.verified_addresses.borrow().iter().enumerate() {
@@ -155,27 +127,9 @@ impl HashBuiltinRunner {
     }
 
     pub fn air_private_input(&self, memory: &Memory) -> Vec<PrivateInput> {
-        let mut private_inputs = vec![];
-        if let Some(segment) = memory.data.get(self.base) {
-            let segment_len = segment.len();
-            for (index, off) in (0..segment_len)
-                .step_by(CELLS_PER_HASH as usize)
-                .enumerate()
-            {
-                // Add the input cells of each hash instance to the private inputs
-                if let (Ok(x), Ok(y)) = (
-                    memory.get_integer((self.base as isize, off).into()),
-                    memory.get_integer((self.base as isize, off + 1).into()),
-                ) {
-                    private_inputs.push(PrivateInput::Pair(PrivateInputPair {
-                        index,
-                        x: *x,
-                        y: *y,
-                    }))
-                }
-            }
-        }
-        private_inputs
+        super::integer_private_inputs(memory, self.base, CELLS_PER_HASH, |index, [x, y]| {
+            PrivateInput::Pair(PrivateInputPair { index, x, y })
+        })
     }
 }
 
@@ -503,6 +457,30 @@ mod tests {
         let mut builtin_b = HashBuiltinRunner::new(Some(1), true);
         builtin_b.extend_additional_data(&additional_data).unwrap();
         assert_eq!(builtin_a.verified_addresses, builtin_b.verified_addresses);
+    }
+
+    #[test]
+    fn air_private_input_keeps_instance_indices_and_reads_relocated_integers() {
+        let builtin = HashBuiltinRunner::new(Some(8), true);
+        let mut memory = memory![
+            ((0, 0), 3),
+            ((0, 3), (0, 0)),
+            ((0, 4), 5),
+            ((0, 6), (-1, 4)),
+            ((0, 7), 7),
+            ((0, 9), 9)
+        ];
+        memory
+            .add_relocation_rule((-1, 0).into(), 42.into())
+            .unwrap();
+        assert_eq!(
+            builtin.air_private_input(&memory),
+            vec![PrivateInput::Pair(PrivateInputPair {
+                index: 2,
+                x: 42.into(),
+                y: 7.into(),
+            })]
+        );
     }
 
     #[test]

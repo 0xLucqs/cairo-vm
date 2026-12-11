@@ -76,8 +76,7 @@ struct Plan {
     max_pc: usize,
     needs_plain_stack: bool,
     code_recorded: bool,
-    // A slot owns at most one transfer. Its allocation is fallible and reused.
-    frames: Vec<induction::FrameTransfer>,
+    frame: Option<induction::FrameTransfer>,
     array_index: Option<usize>,
     straight: Option<straightline::Entry>,
     known_entries: usize,
@@ -205,7 +204,7 @@ impl Plan {
         self.frame_delta = None;
         self.max_pc = self.start;
         self.code_recorded = false;
-        self.frames.clear();
+        self.frame = None;
         self.needs_plain_stack = false;
         self.inputs.clear();
         self.rows.clear();
@@ -248,25 +247,14 @@ impl Plan {
             });
             self.outputs += action.writes();
             self.needs_plain_stack |= matches!(action, Action::Call(_) | Action::Sub(_, _));
-            const OFFSET_BIAS: isize = 1 << 15;
-            self.limits.0 = self
-                .limits
-                .0
-                .min(isize::from(i.off0.min(i.off1).min(i.off2)) + OFFSET_BIAS);
-            self.limits.1 = self
-                .limits
-                .1
-                .max(isize::from(i.off0.max(i.off1).max(i.off2)) + OFFSET_BIAS);
+            let (lo, hi) = i.offset_range();
+            self.limits = (self.limits.0.min(lo), self.limits.1.max(hi));
             self.max_pc = self.max_pc.max(pc);
             self.end = pc + i.size();
             pc = match action {
                 Action::Call(target) => {
                     if target == self.start && self.frame_delta.is_none() {
-                        if let Some(transfer) = induction::FrameTransfer::infer(self) {
-                            if self.frames.try_reserve(1).is_ok() {
-                                self.frames.push(transfer);
-                            }
-                        }
+                        self.frame = induction::FrameTransfer::infer(self);
                     }
                     self.frame_delta = Some(self.outputs as u8);
                     target
@@ -283,16 +271,20 @@ impl Plan {
         vm: &mut VirtualMachine,
         scratch: &mut Scratch,
         stack_builtin: bool,
+        max_steps: usize,
     ) -> Option<()> {
         if self
-            .frames
-            .first()
-            .is_some_and(|f| f.run(vm, self, stack_builtin).is_some())
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.run(vm, self, stack_builtin, max_steps).is_some())
         {
             self.code_recorded = true;
             return Some(());
         }
         if self.rows.is_empty() || (self.needs_plain_stack && stack_builtin) {
+            return None;
+        }
+        if self.rows.len() > max_steps {
             return None;
         }
         let ap = vm.run_context.ap;
@@ -398,8 +390,7 @@ impl Plan {
                     word.mark_accessed();
                 }
             }
-            let (lo, hi) = vm.rc_limits.unwrap_or(self.limits);
-            vm.rc_limits = Some((lo.min(self.limits.0), hi.max(self.limits.1)));
+            vm.record_offset_range(self.limits);
             self.code_recorded = true;
         }
         if let Some(trace) = &mut vm.trace {
@@ -473,13 +464,129 @@ impl BlockEngine {
         Some(slot)
     }
 
+    /// Discover recursive entries before selecting the executable plans for this PC.
+    fn compile_entry(
+        &mut self,
+        slot: usize,
+        vm: &VirtualMachine,
+        stop: Relocatable,
+        hints: &RunHints<'_>,
+    ) {
+        let pc = vm.run_context.pc.offset;
+        let plan = &mut self.slots[slot];
+        plan.compile_at(vm, stop, hints, pc, &self.frame_entries);
+        // A trace or stack growth boundary may have shifted dispatch to an
+        // instruction inside a recursion. Stop its caller at a proven header.
+        let old_entries = self.frame_entries.len();
+        for row in &plan.rows {
+            let Action::Call(target) = row.action else {
+                continue;
+            };
+            if self.frame_entries.len() >= MAX_FRAME_ENTRIES || self.frame_entries.contains(&target)
+            {
+                continue;
+            }
+            let eligible = if target <= row.pc
+                && array_loop::ArrayLoop::discover(
+                    &mut self.array_loops,
+                    vm,
+                    stop,
+                    hints,
+                    target,
+                    row.pc,
+                ) {
+                true
+            } else if target == plan.start {
+                plan.frame.is_some()
+            } else if plan.rows.iter().any(|r| r.pc == target)
+                && plan
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.action, Action::Jnz { .. }))
+            {
+                // Only inspect a callee when this plan contains its entry
+                // and a conditional. Straight-line calls need no probe.
+                let mut entry = Plan::default();
+                entry.compile_at(vm, stop, hints, target, &self.frame_entries);
+                entry.frame.is_some()
+            } else {
+                false
+            };
+            if eligible && self.frame_entries.try_reserve(1).is_ok() {
+                self.frame_entries.push(target);
+            }
+        }
+        if self.frame_entries.len() != old_entries {
+            plan.compile_at(vm, stop, hints, pc, &self.frame_entries);
+        }
+        plan.straight = straightline::Entry::find(&mut self.tapes, vm, pc, stop, hints);
+        plan.array_index = self.array_loops.iter().position(|p| p.entry() == pc);
+    }
+
+    fn execute_at(
+        &mut self,
+        vm: &mut VirtualMachine,
+        stop: Relocatable,
+        hints: &RunHints<'_>,
+        stack_builtin: bool,
+        max_steps: usize,
+    ) -> Option<()> {
+        let pc = vm.run_context.pc.offset;
+        vm.instruction_cache.get(pc)?.as_ref()?;
+        let code_len = vm.segments.memory.data.first()?.len();
+        if pc >= code_len {
+            return None;
+        }
+        let slot = self.plan_index(pc, code_len)?;
+        let plan = &self.slots[slot];
+        if plan.start != pc || plan.known_entries != self.frame_entries.len() {
+            self.compile_entry(slot, vm, stop, hints);
+        }
+        let plan = &mut self.slots[slot];
+        if let Some(index) = plan.array_index {
+            if self.array_loops[index]
+                .run(vm, stack_builtin, max_steps)
+                .is_some()
+            {
+                return Some(());
+            }
+        }
+        if plan
+            .straight
+            .is_some_and(|entry| entry.run(&mut self.tapes, vm, stack_builtin, max_steps))
+        {
+            return Some(());
+        }
+        plan.execute(vm, &mut self.scratch, stack_builtin, max_steps)
+    }
+
     pub(crate) fn run(
         &mut self,
         vm: &mut VirtualMachine,
         stop: Relocatable,
         hints: &RunHints<'_>,
     ) -> Result<bool, VirtualMachineError> {
-        let mut pc = vm.run_context.pc;
+        self.run_inner(vm, stop, hints, None)
+    }
+
+    pub(crate) fn run_with_budget(
+        &mut self,
+        vm: &mut VirtualMachine,
+        stop: Relocatable,
+        hints: &RunHints<'_>,
+        remaining: &mut usize,
+    ) -> Result<bool, VirtualMachineError> {
+        self.run_inner(vm, stop, hints, Some(remaining))
+    }
+
+    #[inline(always)]
+    fn run_inner(
+        &mut self,
+        vm: &mut VirtualMachine,
+        stop: Relocatable,
+        hints: &RunHints<'_>,
+        mut remaining: Option<&mut usize>,
+    ) -> Result<bool, VirtualMachineError> {
         if vm.skip_instruction_execution || !hints.extra_ranges.is_empty() {
             return Ok(false);
         }
@@ -487,91 +594,33 @@ impl BlockEngine {
         if vm.hooks.is_some() {
             return Ok(false);
         }
-        if pc.segment_index != 0 || pc == stop || hints.range_for(pc).is_some() {
+        let can_run =
+            |pc: Relocatable| pc.segment_index == 0 && pc != stop && hints.range_for(pc).is_none();
+        if !can_run(vm.run_context.pc) {
             return Ok(false);
         }
-        // No hint/hook can replace memory, alter builtin placement or revoke the unlimited budget here.
+        // Builtin placement stays fixed until the next hint or hook.
         let stack_builtin = vm.execution_segment_has_builtin();
+        if remaining.as_deref() == Some(&0) {
+            return Ok(false);
+        }
         loop {
-            let warm = vm
-                .instruction_cache
-                .get(pc.offset)
-                .is_some_and(Option::is_some);
-            let code_len = vm.segments.memory.data.first().map_or(0, Vec::len);
-            if warm && pc.offset < code_len {
-                let Some(slot) = self.plan_index(pc.offset, code_len) else {
-                    return Ok(false);
-                };
-                let plan = &mut self.slots[slot];
-                if plan.start != pc.offset || plan.known_entries != self.frame_entries.len() {
-                    plan.compile_at(vm, stop, hints, pc.offset, &self.frame_entries);
-                    // A trace or stack growth boundary may have shifted dispatch to an
-                    // instruction inside a recursion. Stop its caller at a proven header.
-                    let old_entries = self.frame_entries.len();
-                    for row in &plan.rows {
-                        let Action::Call(target) = row.action else {
-                            continue;
-                        };
-                        if self.frame_entries.len() >= MAX_FRAME_ENTRIES
-                            || self.frame_entries.contains(&target)
-                        {
-                            continue;
-                        }
-                        let eligible = if target <= row.pc
-                            && array_loop::ArrayLoop::discover(
-                                &mut self.array_loops,
-                                vm,
-                                stop,
-                                hints,
-                                target,
-                                row.pc,
-                            ) {
-                            true
-                        } else if target == plan.start {
-                            !plan.frames.is_empty()
-                        } else if plan.rows.iter().any(|r| r.pc == target)
-                            && plan
-                                .rows
-                                .iter()
-                                .any(|r| matches!(r.action, Action::Jnz { .. }))
-                        {
-                            // Only inspect a callee when this plan contains its entry
-                            // and a conditional. Straight-line calls need no probe.
-                            let mut entry = Plan::default();
-                            entry.compile_at(vm, stop, hints, target, &self.frame_entries);
-                            !entry.frames.is_empty()
-                        } else {
-                            false
-                        };
-                        if eligible && self.frame_entries.try_reserve(1).is_ok() {
-                            self.frame_entries.push(target);
-                        }
-                    }
-                    if self.frame_entries.len() != old_entries {
-                        plan.compile_at(vm, stop, hints, pc.offset, &self.frame_entries);
-                    }
-                    plan.straight =
-                        straightline::Entry::find(&mut self.tapes, vm, pc.offset, stop, hints);
-                    plan.array_index = self.array_loops.iter().position(|p| p.entry() == pc.offset);
-                }
-                let batched = plan
-                    .array_index
-                    .is_some_and(|index| self.array_loops[index].run(vm, stack_builtin).is_some());
-                let straight = !batched
-                    && plan
-                        .straight
-                        .is_some_and(|entry| entry.run(&mut self.tapes, vm, stack_builtin));
-                if !batched
-                    && !straight
-                    && plan.execute(vm, &mut self.scratch, stack_builtin).is_none()
-                {
-                    vm.step_instruction()?;
-                }
-            } else {
+            let before = vm.current_step;
+            let max_steps = remaining.as_deref().copied().unwrap_or(usize::MAX);
+            if self
+                .execute_at(vm, stop, hints, stack_builtin, max_steps)
+                .is_none()
+            {
                 vm.step_instruction()?;
             }
-            pc = vm.run_context.pc;
-            if pc.segment_index != 0 || pc == stop || hints.range_for(pc).is_some() {
+            let executed = vm.current_step.wrapping_sub(before);
+            if let Some(steps) = remaining.as_deref_mut() {
+                *steps -= executed;
+                if *steps == 0 {
+                    return Ok(true);
+                }
+            }
+            if !can_run(vm.run_context.pc) {
                 return Ok(true);
             }
         }
@@ -698,8 +747,8 @@ mod tests {
             let (mut fast, mut reference) = (make(), make());
             let mut plan = Plan::default();
             plan.compile(&fast, (0, 12).into(), &hints);
-            let frames = plan.frames.first().unwrap();
-            frames.run(&mut fast, &plan, false).unwrap();
+            let frames = plan.frame.as_ref().unwrap();
+            frames.run(&mut fast, &plan, false, usize::MAX).unwrap();
             assert_eq!(fast.current_step, if cap == 13 { 12 } else { 1536 });
             let reference_step = |v: &mut VirtualMachine| {
                 let i = v.decode_current_instruction().unwrap();
@@ -889,8 +938,8 @@ mod tests {
                     reference.set_pc((0, 2).into());
                     let mut plan = Plan::default();
                     plan.compile(&fast, (0, end).into(), &hints);
-                    let frames = plan.frames.first().unwrap();
-                    assert!(frames.run(&mut fast, &plan, false).is_some());
+                    let frames = plan.frame.as_ref().unwrap();
+                    assert!(frames.run(&mut fast, &plan, false, usize::MAX).is_some());
                     assert_eq!(fast.current_step, trips * rows);
                     for _ in 0..fast.current_step {
                         let decoded = reference.decode_current_instruction().unwrap();
@@ -936,17 +985,17 @@ mod tests {
             let mut plan = Plan::default();
             plan.compile(&fast, (0, 8).into(), &hints);
             assert!(plan
-                .frames
-                .first()
+                .frame
+                .as_ref()
                 .unwrap()
-                .run(&mut fast, &plan, false)
+                .run(&mut fast, &plan, false, usize::MAX)
                 .is_none());
             assert_same_state(&fast, &reference);
             let ranges = [None, None, None, Some((0, NonZeroUsize::new(1).unwrap()))];
             plan.compile(&fast, (0, 8).into(), &RunHints::new(Vec::new(), &ranges));
-            assert!(plan.frames.is_empty());
+            assert!(plan.frame.is_none());
             plan.compile(&fast, (0, 3).into(), &hints);
-            assert!(plan.frames.is_empty());
+            assert!(plan.frame.is_none());
         }
     }
 
@@ -980,6 +1029,82 @@ mod tests {
                     assert!(matches!(plan.rows[3].action, Action::Call(6)));
                     assert!(matches!(plan.rows[1].action, Action::Copy(OUTPUT_BASE)));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn metered_plan_matches_scalar_at_row_boundaries() {
+        let program = [(ADD, None), (COPY, None), (MUL, None)];
+        let hints = RunHints::new(Vec::new(), &[]);
+        for trace in [false, true] {
+            for budget in 0..=3 {
+                let make = || vm(&program, &[2u32.into(), 7u32.into()], trace);
+                let (mut fast, mut reference) = (make(), make());
+                let stop = (0, 3).into();
+                let mut remaining = budget;
+                let result = BlockEngine::default()
+                    .run_with_budget(&mut fast, stop, &hints, &mut remaining)
+                    .unwrap();
+                for _ in 0..budget {
+                    reference_step(&mut reference);
+                }
+                assert_eq!(fast.current_step, reference.current_step);
+                assert_eq!(remaining, 0);
+                assert_same_state(&fast, &reference);
+                assert_eq!(result, budget != 0);
+            }
+        }
+
+        fn reference_step(vm: &mut VirtualMachine) {
+            let instruction = vm.decode_current_instruction().unwrap();
+            vm.run_instruction(&instruction).unwrap();
+        }
+    }
+
+    #[test]
+    fn metered_frame_transfer_matches_scalar_at_batch_boundaries() {
+        let code = [
+            (JNZ, Some(4)),
+            (0x480a7ffc7fff8000, None),
+            (RET, None),
+            (0x482a7ffc7ffb8000, None),
+            (0x480a7ffc7fff8000, None),
+            (0x48127ffe7fff8000, None),
+            (0x482680017ffd8000, Some(-1)),
+            (CALL, Some(-9)),
+            (RET, None),
+        ];
+        let inputs = [
+            11u32.into(),
+            8u32.into(),
+            8u32.into(),
+            (1, 0).into(),
+            (0, 14).into(),
+        ];
+        let hints = RunHints::new(Vec::new(), &[]);
+        for trace in [false, true] {
+            for budget in [0, 1, 5, 6, 7, 11, 12, 13] {
+                let make = || {
+                    let mut v = vm(&code, &inputs, trace);
+                    v.segments.memory.data[1].reserve(4096);
+                    v.trace = trace.then(|| Vec::with_capacity(4096).into());
+                    v
+                };
+                let (mut fast, mut reference) = (make(), make());
+                let stop = (0, 14).into();
+                let mut remaining = budget;
+                let result = BlockEngine::default()
+                    .run_with_budget(&mut fast, stop, &hints, &mut remaining)
+                    .unwrap();
+                for _ in 0..budget {
+                    let instruction = reference.decode_current_instruction().unwrap();
+                    reference.run_instruction(&instruction).unwrap();
+                }
+                assert_eq!(fast.current_step, reference.current_step);
+                assert_eq!(remaining, 0);
+                assert_same_state(&fast, &reference);
+                assert_eq!(result, budget != 0);
             }
         }
     }
@@ -1025,7 +1150,7 @@ mod tests {
             plan.compile(&fast, (0, 2).into(), &hints);
             assert_eq!(plan.rows.len(), 2);
             assert!(plan
-                .execute(&mut fast, &mut Scratch::default(), false)
+                .execute(&mut fast, &mut Scratch::default(), false, usize::MAX)
                 .is_none());
             assert_same_state(&fast, &reference);
             let mut engine = BlockEngine::default();
@@ -1068,7 +1193,7 @@ mod tests {
         let mut plan = Plan::default();
         plan.compile(&fast, (0, 2).into(), &hints);
         assert!(plan
-            .execute(&mut fast, &mut Scratch::default(), false)
+            .execute(&mut fast, &mut Scratch::default(), false, usize::MAX)
             .is_none());
         assert_same_state(&fast, &reference);
         let got = BlockEngine::default()
@@ -1098,7 +1223,7 @@ mod tests {
             plan.compile(&fast, (0, 2).into(), &hints);
             assert_eq!(plan.rows.len(), 2);
             assert!(plan
-                .execute(&mut fast, &mut Scratch::default(), false)
+                .execute(&mut fast, &mut Scratch::default(), false, usize::MAX)
                 .is_none());
             assert_same_state(&fast, &reference);
         }
@@ -1174,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn unmetered_custom_hints_and_metered_processors_stay_on_the_interpreter() {
+    fn custom_hints_and_metered_processors_do_not_grant_an_unmetered_block_budget() {
         use crate::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::{
             BuiltinHintProcessor, HintFunc,
         };

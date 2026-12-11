@@ -3,7 +3,7 @@ use super::trace_entry::TraceEntry;
 /// Most Cairo programs execute segment zero with all three offsets below 2^32.
 /// A trace switches to the full representation on its first wider row.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ProgramRow {
+pub(super) struct ProgramRow {
     pub(super) pc: u32,
     pub(super) ap: u32,
     pub(super) fp: u32,
@@ -49,15 +49,11 @@ impl ProgramTrace {
         self.rows.len() + self.omitted
     }
 
-    fn capacity(&self) -> usize {
+    pub(super) fn capacity(&self) -> usize {
         self.rows.capacity() + self.omitted
     }
 
-    pub(crate) fn plain_rows(&self) -> Option<&[ProgramRow]> {
-        self.frames.is_empty().then_some(&self.rows)
-    }
-
-    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = ProgramRow> + '_ {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = ProgramRow> + '_ {
         let sections = self.frames.iter().enumerate().flat_map(move |(i, frame)| {
             let from = i.checked_sub(1).map_or(0, |j| {
                 let prior = &self.frames[j];
@@ -118,15 +114,10 @@ impl Default for TracePrefix {
     }
 }
 
-pub(crate) enum TraceRows<'a> {
-    Full(&'a [TraceEntry]),
-    Program(&'a ProgramTrace),
-}
-
-impl<'a> TraceRows<'a> {
-    pub(crate) fn iter(self) -> impl DoubleEndedIterator<Item = TraceEntry> + 'a {
+impl TracePrefix {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = TraceEntry> + '_ {
         let (full, program) = match self {
-            Self::Full(rows) => (rows, None),
+            Self::Full(rows) => (rows.as_slice(), None),
             Self::Program(rows) => ([].as_slice(), Some(rows)),
         };
         full.iter().cloned().chain(
@@ -134,15 +125,6 @@ impl<'a> TraceRows<'a> {
                 .into_iter()
                 .flat_map(|rows| rows.iter().map(|r| r.expand())),
         )
-    }
-}
-
-impl TracePrefix {
-    pub(crate) fn rows(&self) -> TraceRows<'_> {
-        match self {
-            Self::Full(rows) => TraceRows::Full(rows),
-            Self::Program(rows) => TraceRows::Program(rows),
-        }
     }
 
     pub(crate) fn into_full(self, minimum_capacity: usize) -> Vec<TraceEntry> {

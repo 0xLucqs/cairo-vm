@@ -22,20 +22,9 @@ use crate::{
 use num_traits::ToPrimitive;
 
 fn get_access_indices(
-    exec_scopes: &mut ExecutionScopes,
+    exec_scopes: &ExecutionScopes,
 ) -> Result<&HashMap<Felt252, Vec<Felt252>>, HintError> {
-    let mut access_indices: Option<&HashMap<Felt252, Vec<Felt252>>> = None;
-    if let Some(variable) = exec_scopes
-        .get_local_variables_mut()?
-        .get_mut("access_indices")
-    {
-        if let Some(py_access_indices) = variable.downcast_mut::<HashMap<Felt252, Vec<Felt252>>>() {
-            access_indices = Some(py_access_indices);
-        }
-    }
-    access_indices.ok_or_else(|| {
-        HintError::VariableNotInScopeError("access_indices".to_string().into_boxed_str())
-    })
+    exec_scopes.get_ref("access_indices")
 }
 
 /*Implements hint:
@@ -375,7 +364,7 @@ mod tests {
         //Check that current_access_index is now at range_check_ptr
         check_memory![vm.segments.memory, ((2, 0), 3)];
         assert_eq!(
-            get_access_indices(&mut exec_scopes).unwrap()[&Felt252::from(5)],
+            get_access_indices(&exec_scopes).unwrap()[&Felt252::from(5)],
             current_accessed_indices
         );
     }

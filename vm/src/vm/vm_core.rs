@@ -51,6 +51,19 @@ use fast_execution::{CachedCodeInstruction, CachedInstruction};
 pub const DEFAULT_MAX_TRACEBACK_ENTRIES: u32 = 20;
 const RELATIVE_JUMP_CACHE_SIZE: usize = 4;
 
+/// Cairo records instruction offsets as biased 16-bit integers in the range-check limits.
+fn instruction_offset_range(off0: isize, off1: isize, off2: isize) -> (isize, isize) {
+    const BIAS: isize = 1 << 15;
+    let (a, b, c) = (off0 + BIAS, off1 + BIAS, off2 + BIAS);
+    (a.min(b).min(c), a.max(b).max(c))
+}
+
+#[inline]
+fn extend_offset_range(limits: &mut Option<(isize, isize)>, range: (isize, isize)) {
+    let (lo, hi) = limits.unwrap_or(range);
+    *limits = Some((lo.min(range.0), hi.max(range.1)));
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub struct Operands {
     dst: MaybeRelocatable,
@@ -90,24 +103,14 @@ impl TryFrom<OpcodeExtension> for ExtendedExecutionResourceType {
 pub struct DeducedOperands(u8);
 
 impl DeducedOperands {
-    fn set_dst(&mut self, value: bool) {
-        self.0 |= value as u8;
-    }
-    fn set_op0(&mut self, value: bool) {
-        self.0 |= (value as u8) << 1;
-    }
-    fn set_op1(&mut self, value: bool) {
-        self.0 |= (value as u8) << 2;
-    }
+    const DST: u8 = 1;
+    const OP0: u8 = 2;
+    const OP1: u8 = 4;
 
-    fn was_dest_deducted(&self) -> bool {
-        self.0 & 1 != 0
-    }
-    fn was_op0_deducted(&self) -> bool {
-        self.0 & (1 << 1) != 0
-    }
-    fn was_op1_deducted(&self) -> bool {
-        self.0 & (1 << 2) != 0
+    fn missing(dst: bool, op0: bool, op1: bool) -> Self {
+        Self(
+            (u8::from(dst) * Self::DST) | (u8::from(op0) * Self::OP0) | (u8::from(op1) * Self::OP1),
+        )
     }
 }
 
@@ -465,25 +468,28 @@ impl VirtualMachine {
         operands: &Operands,
         operands_addresses: &OperandsAddresses,
     ) -> Result<(), VirtualMachineError> {
-        if deduced_operands.was_op0_deducted() {
-            self.segments
-                .memory
-                .insert(operands_addresses.op0_addr, &operands.op0)
-                .map_err(VirtualMachineError::Memory)?;
+        // Committing op0, op1 and dst in this order determines the partial state on error.
+        for (flag, address, value) in [
+            (
+                DeducedOperands::OP0,
+                operands_addresses.op0_addr,
+                &operands.op0,
+            ),
+            (
+                DeducedOperands::OP1,
+                operands_addresses.op1_addr,
+                &operands.op1,
+            ),
+            (
+                DeducedOperands::DST,
+                operands_addresses.dst_addr,
+                &operands.dst,
+            ),
+        ] {
+            if deduced_operands.0 & flag != 0 {
+                self.segments.memory.insert(address, value)?;
+            }
         }
-        if deduced_operands.was_op1_deducted() {
-            self.segments
-                .memory
-                .insert(operands_addresses.op1_addr, &operands.op1)
-                .map_err(VirtualMachineError::Memory)?;
-        }
-        if deduced_operands.was_dest_deducted() {
-            self.segments
-                .memory
-                .insert(operands_addresses.dst_addr, &operands.dst)
-                .map_err(VirtualMachineError::Memory)?;
-        }
-
         Ok(())
     }
 
@@ -534,29 +540,16 @@ impl VirtualMachine {
         off2: isize,
         addresses: &OperandsAddresses,
     ) {
-        Self::record_registers_and_offsets(
-            &self.run_context,
-            &mut self.trace,
-            &mut self.rc_limits,
-            off0,
-            off1,
-            off2,
-        );
+        Self::record_registers(&self.run_context, &mut self.trace);
+        self.record_offset_range(instruction_offset_range(off0, off1, off2));
         self.segments.memory.mark_as_accessed(addresses.dst_addr);
         self.segments.memory.mark_as_accessed(addresses.op0_addr);
         self.segments.memory.mark_as_accessed(addresses.op1_addr);
         self.segments.memory.mark_as_accessed(self.run_context.pc);
     }
 
-    #[inline(always)]
-    fn record_registers_and_offsets(
-        context: &RunContext,
-        trace: &mut Option<TraceStorage>,
-        rc_limits: &mut Option<(isize, isize)>,
-        off0: isize,
-        off1: isize,
-        off2: isize,
-    ) {
+    #[inline]
+    fn record_registers(context: &RunContext, trace: &mut Option<TraceStorage>) {
         if let Some(trace) = trace {
             trace.push(TraceEntry {
                 pc: context.pc,
@@ -564,17 +557,10 @@ impl VirtualMachine {
                 fp: context.fp,
             });
         }
-        const OFFSET_BITS: u32 = 16;
-        let (off0, off1, off2) = (
-            off0 + (1isize << (OFFSET_BITS - 1)),
-            off1 + (1isize << (OFFSET_BITS - 1)),
-            off2 + (1isize << (OFFSET_BITS - 1)),
-        );
-        let (min, max) = rc_limits.unwrap_or((off0, off0));
-        *rc_limits = Some((
-            min.min(off0).min(off1).min(off2),
-            max.max(off0).max(off1).max(off2),
-        ));
+    }
+
+    fn record_offset_range(&mut self, range: (isize, isize)) {
+        extend_offset_range(&mut self.rc_limits, range);
     }
 
     /// Executes a Blake2s or Blake2sLastBlock instruction.
@@ -746,51 +732,32 @@ impl VirtualMachine {
         Ok(())
     }
 
-    fn compute_op0_deductions(
+    /// Builtins get the first chance to supply a missing operand. Arithmetic inference
+    /// can also determine the result of the instruction.
+    fn resolve_operand(
         &self,
-        op0_addr: Relocatable,
-        res: &mut Option<MaybeRelocatable>,
-        instruction: &Instruction,
-        dst_op: &Option<MaybeRelocatable>,
-        op1_op: &Option<MaybeRelocatable>,
+        name: &str,
+        address: Relocatable,
+        existing: Option<MaybeRelocatable>,
+        result: &mut Option<MaybeRelocatable>,
+        infer: impl FnOnce() -> Result<
+            (Option<MaybeRelocatable>, Option<MaybeRelocatable>),
+            VirtualMachineError,
+        >,
     ) -> Result<MaybeRelocatable, VirtualMachineError> {
-        let op0_op = match self.deduce_memory_cell(op0_addr)? {
-            None => {
-                let op0;
-                (op0, *res) = self.deduce_op0(instruction, dst_op.as_ref(), op1_op.as_ref())?;
-                op0
-            }
-            deduced_memory_cell => deduced_memory_cell,
-        };
-        let op0 = op0_op.ok_or_else(|| {
-            VirtualMachineError::FailedToComputeOperands(Box::new(("op0".to_string(), op0_addr)))
-        })?;
-        Ok(op0)
-    }
-
-    fn compute_op1_deductions(
-        &self,
-        op1_addr: Relocatable,
-        res: &mut Option<MaybeRelocatable>,
-        instruction: &Instruction,
-        dst_op: &Option<MaybeRelocatable>,
-        op0: &MaybeRelocatable,
-    ) -> Result<MaybeRelocatable, VirtualMachineError> {
-        let op1_op = match self.deduce_memory_cell(op1_addr)? {
-            None => {
-                let (op1, deduced_res) =
-                    self.deduce_op1(instruction, dst_op.as_ref(), Some(op0.clone()))?;
-                if res.is_none() {
-                    *res = deduced_res
-                }
-                op1
-            }
-            deduced_memory_cell => deduced_memory_cell,
-        };
-        let op1 = op1_op.ok_or_else(|| {
-            VirtualMachineError::FailedToComputeOperands(Box::new(("op1".to_string(), op1_addr)))
-        })?;
-        Ok(op1)
+        if let Some(value) = existing {
+            return Ok(value);
+        }
+        if let Some(value) = self.deduce_memory_cell(address)? {
+            return Ok(value);
+        }
+        let (operand, inferred_result) = infer()?;
+        if result.is_none() {
+            *result = inferred_result;
+        }
+        operand.ok_or_else(|| {
+            VirtualMachineError::FailedToComputeOperands(Box::new((name.to_owned(), address)))
+        })
     }
 
     /// Compute operands and result, trying to deduce them if normal memory access returns a None
@@ -811,40 +778,21 @@ impl VirtualMachine {
             .compute_op1_addr(instruction, op0_op.as_ref())?;
         let op1_op = self.segments.memory.get(&op1_addr).map(Cow::into_owned);
 
-        let mut res: Option<MaybeRelocatable> = None;
-
-        let mut deduced_operands = DeducedOperands::default();
-
-        //Deduce op0 if it wasnt previously computed
-        let op0 = match op0_op {
-            Some(op0) => op0,
-            None => {
-                deduced_operands.set_op0(true);
-                self.compute_op0_deductions(op0_addr, &mut res, instruction, &dst_op, &op1_op)?
-            }
-        };
-
-        //Deduce op1 if it wasnt previously computed
-        let op1 = match op1_op {
-            Some(op1) => op1,
-            None => {
-                deduced_operands.set_op1(true);
-                self.compute_op1_deductions(op1_addr, &mut res, instruction, &dst_op, &op0)?
-            }
-        };
-
-        //Compute res if it wasnt previously deduced
+        let deduced_operands =
+            DeducedOperands::missing(dst_op.is_none(), op0_op.is_none(), op1_op.is_none());
+        let mut res = None;
+        let op0 = self.resolve_operand("op0", op0_addr, op0_op, &mut res, || {
+            self.deduce_op0(instruction, dst_op.as_ref(), op1_op.as_ref())
+        })?;
+        let op1 = self.resolve_operand("op1", op1_addr, op1_op, &mut res, || {
+            self.deduce_op1(instruction, dst_op.as_ref(), Some(op0.clone()))
+        })?;
         if res.is_none() {
             res = self.compute_res(instruction, &op0, &op1)?;
         }
-
-        //Deduce dst if it wasnt previously computed
         let dst = match dst_op {
-            Some(dst) => dst,
-            None => {
-                deduced_operands.set_dst(true);
-                self.deduce_dst(instruction, &res)?
-            }
+            Some(value) => value,
+            None => self.deduce_dst(instruction, &res)?,
         };
         let accessed_addresses = OperandsAddresses {
             dst_addr,
@@ -1401,113 +1349,60 @@ impl VirtualMachine {
     }
 }
 
+#[derive(Default)]
 pub struct VirtualMachineBuilder {
-    pub(crate) run_context: RunContext,
-    pub(crate) builtin_runners: Vec<BuiltinRunner>,
-    pub(crate) segments: MemorySegmentManager,
-    pub(crate) trace: Option<Vec<TraceEntry>>,
-    pub(crate) current_step: usize,
-    skip_instruction_execution: bool,
-    run_finished: bool,
-    #[cfg(feature = "test_utils")]
-    pub(crate) hooks: Option<Box<dyn crate::vm::hooks::StepHooks>>,
-    pub(crate) max_traceback_entries: u32,
-}
-
-impl Default for VirtualMachineBuilder {
-    fn default() -> Self {
-        let run_context = RunContext {
-            pc: Relocatable::from((0, 0)),
-            ap: 0,
-            fp: 0,
-        };
-
-        VirtualMachineBuilder {
-            run_context,
-            builtin_runners: Vec::new(),
-            trace: None,
-            current_step: 0,
-            skip_instruction_execution: false,
-            segments: MemorySegmentManager::new(),
-            run_finished: false,
-            #[cfg(feature = "test_utils")]
-            hooks: None,
-            max_traceback_entries: DEFAULT_MAX_TRACEBACK_ENTRIES,
-        }
-    }
+    vm: VirtualMachine,
 }
 
 impl VirtualMachineBuilder {
-    pub fn run_context(mut self, run_context: RunContext) -> VirtualMachineBuilder {
-        self.run_context = run_context;
+    pub fn run_context(mut self, run_context: RunContext) -> Self {
+        self.vm.run_context = run_context;
         self
     }
 
-    pub fn builtin_runners(mut self, builtin_runners: Vec<BuiltinRunner>) -> VirtualMachineBuilder {
-        self.builtin_runners = builtin_runners;
+    pub fn builtin_runners(mut self, builtin_runners: Vec<BuiltinRunner>) -> Self {
+        self.vm.builtin_runners = builtin_runners;
         self
     }
 
-    pub fn segments(mut self, segments: MemorySegmentManager) -> VirtualMachineBuilder {
-        self.segments = segments;
+    pub fn segments(mut self, segments: MemorySegmentManager) -> Self {
+        self.vm.segments = segments;
         self
     }
 
-    pub fn trace(mut self, trace: Option<Vec<TraceEntry>>) -> VirtualMachineBuilder {
-        self.trace = trace;
+    pub fn trace(mut self, trace: Option<Vec<TraceEntry>>) -> Self {
+        self.vm.trace = trace.map(Into::into);
         self
     }
 
-    pub fn current_step(mut self, current_step: usize) -> VirtualMachineBuilder {
-        self.current_step = current_step;
+    pub fn current_step(mut self, current_step: usize) -> Self {
+        self.vm.current_step = current_step;
         self
     }
 
-    pub fn skip_instruction_execution(
-        mut self,
-        skip_instruction_execution: bool,
-    ) -> VirtualMachineBuilder {
-        self.skip_instruction_execution = skip_instruction_execution;
+    pub fn skip_instruction_execution(mut self, skip_instruction_execution: bool) -> Self {
+        self.vm.skip_instruction_execution = skip_instruction_execution;
         self
     }
 
-    pub fn run_finished(mut self, run_finished: bool) -> VirtualMachineBuilder {
-        self.run_finished = run_finished;
+    pub fn run_finished(mut self, run_finished: bool) -> Self {
+        self.vm.run_finished = run_finished;
         self
     }
 
     #[cfg(feature = "test_utils")]
-    pub fn hooks(mut self, hooks: Box<dyn crate::vm::hooks::StepHooks>) -> VirtualMachineBuilder {
-        self.hooks = Some(hooks);
+    pub fn hooks(mut self, hooks: Box<dyn crate::vm::hooks::StepHooks>) -> Self {
+        self.vm.hooks = Some(hooks);
         self
     }
 
-    pub fn max_traceback_entries(mut self, max_traceback_entries: u32) -> VirtualMachineBuilder {
-        self.max_traceback_entries = max_traceback_entries;
+    pub fn max_traceback_entries(mut self, max_traceback_entries: u32) -> Self {
+        self.vm.max_traceback_entries = max_traceback_entries;
         self
     }
 
     pub fn build(self) -> VirtualMachine {
-        VirtualMachine {
-            run_context: self.run_context,
-            builtin_runners: self.builtin_runners,
-            simulated_builtin_runners: Vec::new(),
-            extended_resource_counter: HashMap::new(),
-            trace: self.trace.map(Into::into),
-            current_step: self.current_step,
-            skip_instruction_execution: self.skip_instruction_execution,
-            segments: self.segments,
-            rc_limits: None,
-            run_finished: self.run_finished,
-            instruction_cache: Vec::new(),
-            other_instruction_cache: Vec::new(),
-            relative_jump_cache: [None; RELATIVE_JUMP_CACHE_SIZE],
-            #[cfg(feature = "test_utils")]
-            hooks: self.hooks,
-            relocation_table: None,
-            disable_trace_padding: false,
-            max_traceback_entries: self.max_traceback_entries,
-        }
+        self.vm
     }
 }
 

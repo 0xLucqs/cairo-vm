@@ -6,7 +6,7 @@ use crate::serde::deserialize_program::OffsetValue;
 use crate::serde::deserialize_program::Reference;
 use crate::types::exec_scope::ExecutionScopes;
 use crate::types::instruction::Register;
-use crate::types::program::HintRange;
+use crate::types::program::{HintRange, Program};
 use crate::types::relocatable::Relocatable;
 use crate::vm::errors::hint_errors::HintError;
 use crate::vm::errors::vm_errors::VirtualMachineError;
@@ -101,6 +101,39 @@ impl<'program> RunHints<'program> {
             static_ranges,
             extra_ranges: HashMap::new(),
         }
+    }
+
+    pub(crate) fn for_program(
+        program: &'program Program,
+        processor: &mut dyn HintProcessor,
+    ) -> Result<Self, VirtualMachineError> {
+        let data = &program.shared_program_data;
+        let hints = Self::compile_data(program, &data.reference_manager, processor)?;
+        Ok(Self::new(hints, &data.hints_collection.hints_ranges))
+    }
+
+    pub(crate) fn compile_data(
+        program: &Program,
+        references: &[HintReference],
+        hint_executor: &mut dyn HintProcessor,
+    ) -> Result<Vec<Box<dyn Any>>, VirtualMachineError> {
+        program
+            .shared_program_data
+            .hints_collection
+            .iter_hints()
+            .map(|hint| {
+                hint_executor
+                    .compile_hint(
+                        &hint.code,
+                        &hint.flow_tracking_data.ap_tracking,
+                        &hint.flow_tracking_data.reference_ids,
+                        references,
+                        &hint.accessible_scopes,
+                        program.constants.clone(),
+                    )
+                    .map_err(|_| VirtualMachineError::CompileHintFail(hint.code.clone().into()))
+            })
+            .collect()
     }
 
     /// Returns the range in `datas` of the hints at `pc`.

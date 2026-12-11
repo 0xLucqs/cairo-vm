@@ -123,6 +123,10 @@ impl CachedInstruction {
         }
     }
 
+    fn offset_range(self) -> (isize, isize) {
+        super::instruction_offset_range(self.off0.into(), self.off1.into(), self.off2.into())
+    }
+
     pub(super) fn size(self) -> usize {
         if self.op1_addr == Op1Addr::Imm {
             2
@@ -199,88 +203,49 @@ impl CachedInstruction {
 }
 
 impl VirtualMachine {
-    /// Execute decoded instructions while PC stays inside a hint-free program interval.
-    /// Its bounds also exclude the stop address, so internal jumps need only a range check.
-    pub(crate) fn run_hint_free_region(
+    /// Keep a custom resource tracker on the instruction boundary, including the
+    /// final successful step before a stop, a hint, or a failing instruction.
+    pub(crate) fn run_metered_region(
         &mut self,
         stop: Relocatable,
         hints: &RunHints<'_>,
         processor: &mut dyn HintProcessor,
     ) -> Result<bool, VirtualMachineError> {
-        let pc = self.run_context.pc;
-        if pc.segment_index != 0
-            || self.skip_instruction_execution
-            || !hints.extra_ranges.is_empty()
-        {
-            return Ok(false);
-        }
         #[cfg(feature = "test_utils")]
         if self.hooks.is_some() {
             return Ok(false);
         }
-        let Some(program) = self.segments.memory.data.first() else {
-            return Ok(false);
-        };
-        let ranges = hints.static_ranges;
-        if pc.offset >= program.len() || ranges.get(pc.offset).is_some_and(Option::is_some) {
+        if self.skip_instruction_execution || !hints.extra_ranges.is_empty() {
             return Ok(false);
         }
-
-        // Bound search cost even when jumping around a large sparse hint table.
-        const LOOKAHEAD: usize = 32;
-        let (mut start, mut end) = if pc.offset >= ranges.len() {
-            (ranges.len(), program.len())
-        } else {
-            let first = pc.offset.saturating_sub(LOOKAHEAD);
-            let last = pc.offset.saturating_add(LOOKAHEAD).min(ranges.len());
-            let before = &ranges[first..pc.offset];
-            let after = &ranges[pc.offset..last];
-            (
-                before
-                    .iter()
-                    .rposition(Option::is_some)
-                    .map_or(first, |n| first + n + 1),
-                after
-                    .iter()
-                    .position(Option::is_some)
-                    .map_or(
-                        if last == ranges.len() {
-                            program.len()
-                        } else {
-                            last
-                        },
-                        |n| pc.offset + n,
-                    )
-                    .min(program.len()),
-            )
+        let code_len = self.segments.memory.data.first().map_or(0, Vec::len);
+        let ready = |pc: Relocatable| {
+            pc.segment_index == 0
+                && pc != stop
+                && pc.offset < code_len
+                && hints
+                    .static_ranges
+                    .get(pc.offset)
+                    .is_none_or(Option::is_none)
         };
-        if stop.segment_index == 0 {
-            if stop.offset < pc.offset {
-                start = start.max(stop.offset + 1);
-            } else {
-                end = end.min(stop.offset);
-            }
+        if !ready(self.run_context.pc) {
+            return Ok(false);
         }
-        let length = end - start;
         loop {
-            if let Some(instruction) = self
-                .instruction_cache
-                .get(self.run_context.pc.offset)
-                .copied()
-                .flatten()
-            {
+            let pc = self.run_context.pc.offset;
+            if let Some(instruction) = self.instruction_cache.get(pc).copied().flatten() {
                 if instruction.stack_append()
                     && self
                         .instruction_cache
-                        .get(self.run_context.pc.offset + instruction.size())
+                        .get(pc + instruction.size())
                         .copied()
                         .flatten()
                         .is_some_and(CachedInstruction::stack_append)
                 {
-                    if self.run_stack_sequence(instruction, end, processor)? {
+                    if self.run_stack_sequence(instruction, ready, processor)? {
                         return Ok(true);
                     }
-                    // The resource callback already admitted the first unsupported instruction.
+                    // The tracker already admitted the first instruction the sequence declined.
                     self.step_instruction()?;
                 } else {
                     self.run_cached_instruction(instruction)
@@ -290,8 +255,7 @@ impl VirtualMachine {
                 self.step_instruction()?;
             }
             processor.consume_step();
-            let next = self.run_context.pc;
-            if next.segment_index != 0 || next.offset.wrapping_sub(start) >= length {
+            if !ready(self.run_context.pc) {
                 return Ok(true);
             }
             if processor.consumed() {
@@ -305,7 +269,7 @@ impl VirtualMachine {
     fn run_stack_sequence(
         &mut self,
         mut instruction: CachedInstruction,
-        end: usize,
+        ready: impl Fn(Relocatable) -> bool,
         processor: &mut dyn HintProcessor,
     ) -> Result<bool, VirtualMachineError> {
         let Some((code, stack)) = self.segments.memory.program_and_unvalidated_stack() else {
@@ -348,14 +312,8 @@ impl VirtualMachine {
                 break;
             };
             stack.push(value);
-            Self::record_registers_and_offsets(
-                &self.run_context,
-                &mut self.trace,
-                &mut self.rc_limits,
-                instruction.off0.into(),
-                instruction.off1.into(),
-                instruction.off2.into(),
-            );
+            Self::record_registers(&self.run_context, &mut self.trace);
+            super::extend_offset_range(&mut self.rc_limits, instruction.offset_range());
             stack[ap].mark_accessed();
             stack[op0_index].mark_accessed();
             if immediate {
@@ -368,7 +326,7 @@ impl VirtualMachine {
             self.run_context.pc.offset = pc + instruction.size();
             self.current_step += 1;
             processor.consume_step();
-            if self.run_context.pc.offset >= end {
+            if !ready(self.run_context.pc) {
                 return Ok(true);
             }
             if processor.consumed() {
@@ -1346,8 +1304,15 @@ pub(super) mod tests {
         assert_same_state(&fast, &reference);
     }
 
+    fn metered_runner(vm: VirtualMachine) -> CairoRunner {
+        let config = Cairo0RunConfig::default().run_config().unwrap();
+        let mut runner = CairoRunner::new(&Program::default(), &config);
+        runner.vm = vm;
+        runner
+    }
+
     #[test]
-    fn fused_stack_sequence_matches_every_prefix_and_fallback() {
+    fn metered_runner_matches_every_prefix_and_fallback() {
         use crate::vm::runners::cairo_runner::{ResourceTracker, RunResources};
         const COPY: u128 = 0x48127fff7fff8000;
         const ADD: u128 = 0x48307fff7ffe8000;
@@ -1361,7 +1326,7 @@ pub(super) mod tests {
         ];
         for &words in programs {
             for trace in [false, true] {
-                for budget in 1..=5 {
+                for (budget, callbacks) in itertools::iproduct!(1..=5, [false, true]) {
                     let make_vm = || {
                         let mut vm = fixture(
                             words[0],
@@ -1387,20 +1352,18 @@ pub(super) mod tests {
                         vm.set_pc((0, 0).into());
                         vm
                     };
-                    let (mut fast, mut reference) = (make_vm(), make_vm());
+                    let (mut fast, mut reference) = (metered_runner(make_vm()), make_vm());
                     let resources =
                         || BuiltinHintProcessor::new(Default::default(), RunResources::new(budget));
                     let (mut tracker, mut reference_tracker) = (resources(), resources());
-                    let first = fast.instruction_cache[0].unwrap();
-                    let actual = match fast.run_stack_sequence(first, words.len(), &mut tracker) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => {
-                            // This fixture has a missing operand only in the final instruction.
-                            assert_eq!(fast.run_context.pc.offset + 1, words.len());
-                            fast.step_instruction()
-                        }
-                        Err(e) => Err(e),
-                    };
+                    if callbacks {
+                        use crate::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::HintFunc;
+                        tracker.add_hint(
+                            "unused override".into(),
+                            std::rc::Rc::new(HintFunc(Box::new(|_, _, _, _, _| unreachable!()))),
+                        );
+                    }
+                    let actual = fast.run_until_pc((0, words.len()).into(), &mut tracker);
                     let expected = loop {
                         if reference.run_context.pc.offset == words.len() {
                             break Ok(());
@@ -1416,10 +1379,10 @@ pub(super) mod tests {
                     assert_eq!(
                         format!("{actual:?}"),
                         format!("{expected:?}"),
-                        "{words:x?} budget {budget}"
+                        "{words:x?} budget {budget}, callbacks {callbacks}"
                     );
                     assert_eq!(tracker.run_resources(), reference_tracker.run_resources());
-                    assert_same_state(&fast, &reference);
+                    assert_same_state(&fast.vm, &reference);
                 }
             }
         }
@@ -1446,12 +1409,54 @@ pub(super) mod tests {
             }
             let memory = fast.segments.memory.data.clone();
             assert!(!fast
-                .run_stack_sequence(cached, 1, &mut BuiltinHintProcessor::new_empty())
+                .run_stack_sequence(
+                    cached,
+                    |pc| pc.offset < 1,
+                    &mut BuiltinHintProcessor::new_empty()
+                )
                 .unwrap());
             assert_eq!(fast.segments.memory.data, memory);
             assert_eq!(fast.current_step, 0);
             assert_eq!(fast.run_context.pc.offset, 0);
             assert!(fast.trace.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn metered_stack_writes_match_the_interpreter() {
+        const COPY: u128 = 0x48127fff7fff8000;
+        for case in 0..4 {
+            let make_vm = || {
+                let mut fast = fixture(COPY, &[Some(7u32.into())], 1, 1, true);
+                fast.segments.memory.data[1].reserve(2);
+                match case {
+                    0 => fast.segments.memory.data[1].shrink_to_fit(),
+                    1 => fast.segments.memory.data[1].push(MemoryCell::NONE),
+                    2 => fast
+                        .segments
+                        .memory
+                        .add_validation_rule(1, ValidationRule(Box::new(|_, addr| Ok(vec![addr])))),
+                    3 => {
+                        fast.segments.memory.data[1][0] = MemoryCell::new((-1, 0).into());
+                    }
+                    _ => unreachable!(),
+                }
+                fast
+            };
+            let mut runner = metered_runner(make_vm());
+            let mut reference = make_vm();
+            let mut processor = BuiltinHintProcessor::new(
+                Default::default(),
+                crate::vm::runners::cairo_runner::RunResources::new(1),
+            );
+            let actual = runner.run_until_pc((0, 1).into(), &mut processor);
+            let expected = reference_step(&mut reference);
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "case {case}"
+            );
+            assert_same_state(&runner.vm, &reference);
         }
     }
 

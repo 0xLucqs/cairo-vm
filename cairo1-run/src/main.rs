@@ -6,16 +6,10 @@ use cairo_lang_compiler::{
 };
 use cairo_vm::types::layout::CairoLayoutParams;
 use cairo_vm::vm::vm_core::DEFAULT_MAX_TRACEBACK_ENTRIES;
-use cairo_vm::{
-    air_public_input::PublicInputError, types::layout_name::LayoutName,
-    vm::errors::trace_errors::TraceError, Felt252,
-};
+use cairo_vm::{air_public_input::PublicInputError, types::layout_name::LayoutName, Felt252};
 use clap::{Parser, ValueHint};
 use itertools::Itertools;
-use std::{
-    io::{self, Write},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -182,26 +176,11 @@ fn run(args: impl Iterator<Item = String>) -> Result<Option<String>, Error> {
 
     if let (Some(file_path), Some(trace_file), Some(memory_file)) = (
         args.air_private_input,
-        args.trace_file.clone(),
-        args.memory_file.clone(),
+        args.trace_file.as_ref(),
+        args.memory_file.as_ref(),
     ) {
-        // Get absolute paths of trace_file & memory_file
-        let trace_path = trace_file
-            .as_path()
-            .canonicalize()
-            .unwrap_or(trace_file.clone())
-            .to_string_lossy()
-            .to_string();
-        let memory_path = memory_file
-            .as_path()
-            .canonicalize()
-            .unwrap_or(memory_file.clone())
-            .to_string_lossy()
-            .to_string();
-
-        let json = runner
-            .get_air_private_input()
-            .to_serializable(trace_path, memory_path)
+        let json = output
+            .get_air_private_input(trace_file, memory_file)
             .serialize_json()
             .map_err(PublicInputError::Serde)?;
         std::fs::write(file_path, json)?;
@@ -213,23 +192,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<Option<String>, Error> {
             .write_zip_file(file_path, args.merge_extra_segments)?
     }
 
-    if let Some(trace_path) = args.trace_file {
-        let trace = output
-            .trace_file()
-            .ok_or(Error::Trace(TraceError::TraceNotRelocated))?;
-        let trace_file = std::fs::File::create(trace_path)?;
-        let mut trace_writer = io::BufWriter::with_capacity(3 * 1024 * 1024, trace_file);
-
-        trace_writer = trace.write_to(trace_writer)?;
-        trace_writer.flush()?;
-    }
-    if let Some(memory_path) = args.memory_file {
-        let memory_file = std::fs::File::create(memory_path)?;
-        let mut memory_writer = io::BufWriter::with_capacity(5 * 1024 * 1024, memory_file);
-
-        output.write_memory_buffered(&mut memory_writer)?;
-        memory_writer.flush()?;
-    }
+    output.write_binary_files::<Error>(args.trace_file.as_deref(), args.memory_file.as_deref())?;
 
     Ok(serialized_output)
 }

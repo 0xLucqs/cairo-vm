@@ -22,15 +22,9 @@ use super::{dict_manager::DictManager, hint_utils::get_maybe_relocatable_from_va
 pub const DICT_ACCESS_SIZE: usize = 3;
 
 fn copy_initial_dict(
-    exec_scopes: &mut ExecutionScopes,
+    exec_scopes: &ExecutionScopes,
 ) -> Option<HashMap<MaybeRelocatable, MaybeRelocatable>> {
-    let mut initial_dict: Option<HashMap<MaybeRelocatable, MaybeRelocatable>> = None;
-    if let Some(variable) = exec_scopes.get_local_variables().ok()?.get("initial_dict") {
-        if let Some(dict) = variable.downcast_ref::<HashMap<MaybeRelocatable, MaybeRelocatable>>() {
-            initial_dict = Some(dict.clone());
-        }
-    }
-    initial_dict
+    exec_scopes.get("initial_dict").ok()
 }
 
 /*Implements hint:

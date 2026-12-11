@@ -14,14 +14,17 @@ use crate::program_from_casm_contract_class;
 mod run_from_entrypoint_tests;
 
 #[test]
-fn compiled_blocks_require_an_unlimited_casm_hint_budget() {
+fn casm_blocks_charge_the_same_counter_as_individual_steps() {
     for validate_segment_arena in [false, true] {
-        let unlimited =
+        let mut unlimited =
             Cairo1HintProcessor::new(&[], RunResources::default(), validate_segment_arena);
         assert!(unlimited.allows_unmetered_blocks());
+        assert!(unlimited.block_step_budget().is_none());
         let mut metered =
-            Cairo1HintProcessor::new(&[], RunResources::new(1), validate_segment_arena);
+            Cairo1HintProcessor::new(&[], RunResources::new(3), validate_segment_arena);
         assert!(!metered.allows_unmetered_blocks());
+        *metered.block_step_budget().unwrap() -= 2;
+        assert_eq!(metered.get_n_steps(), Some(1));
         metered.consume_step();
         assert!(metered.consumed());
         assert!(!metered.allows_unmetered_blocks());

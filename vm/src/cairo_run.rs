@@ -535,88 +535,90 @@ pub fn write_encoded_trace(
     dest: &mut impl BinaryWrite,
 ) -> Result<(), EncodeTraceError> {
     for (i, entry) in relocated_trace.iter().enumerate() {
-        write_trace_entry(entry, dest).map_err(|e| EncodeTraceError(i, e))?;
+        write_trace_record(trace_record(entry), dest).map_err(|e| EncodeTraceError(i, e))?;
     }
 
     Ok(())
 }
 
-fn write_trace_entry(
-    entry: &RelocatedTraceEntry,
-    dest: &mut impl BinaryWrite,
-) -> Result<(), WriteError> {
-    dest.write_all(&(entry.ap as u64).to_le_bytes())?;
-    dest.write_all(&(entry.fp as u64).to_le_bytes())?;
-    dest.write_all(&(entry.pc as u64).to_le_bytes())
+fn write_trace_record(record: TraceRecord, dest: &mut impl BinaryWrite) -> Result<(), WriteError> {
+    for register in record {
+        dest.write_all(&register)?;
+    }
+    Ok(())
+}
+
+type TraceRecord = [[u8; size_of::<u64>()]; 3];
+
+fn trace_record(row: &RelocatedTraceEntry) -> TraceRecord {
+    [row.ap, row.fp, row.pc].map(|register| (register as u64).to_le_bytes())
 }
 
 /// Writes the trace through a buffered writer, batching complete records.
-/// Other capacities or existing buffer alignments retain the generic encoder's writes.
 pub fn write_encoded_trace_buffered<W: std::io::Write>(
     relocated_trace: &[RelocatedTraceEntry],
     dest: &mut std::io::BufWriter<W>,
 ) -> Result<(), EncodeTraceError> {
-    write_trace_parts_buffered(relocated_trace, Clone::clone, None, dest)
+    write_trace_parts_buffered(relocated_trace.iter().cloned(), None, dest)
 }
 
-const TRACE_BATCH_ENTRIES: usize = 256;
+const BATCH_RECORDS: usize = 256;
 
-fn write_trace_parts_buffered<T, W: std::io::Write>(
-    prefix: &[T],
-    relocate: impl Fn(&T) -> RelocatedTraceEntry,
+fn write_trace_parts_buffered<W: std::io::Write>(
+    prefix: impl Iterator<Item = RelocatedTraceEntry>,
     repeated: Option<&(RelocatedTraceEntry, usize)>,
     dest: &mut std::io::BufWriter<W>,
 ) -> Result<(), EncodeTraceError> {
-    const REGISTER_BYTES: usize = core::mem::size_of::<u64>();
-    const ENTRY_BYTES: usize = 3 * REGISTER_BYTES;
-    const BATCH_BYTES: usize = TRACE_BATCH_ENTRIES * ENTRY_BYTES;
-    if dest.capacity() <= BATCH_BYTES
-        || dest.capacity() % BATCH_BYTES != 0
-        || dest.buffer().len() % BATCH_BYTES != 0
+    let records = prefix.map(|row| trace_record(&row)).chain(
+        repeated
+            .into_iter()
+            .flat_map(|(row, count)| std::iter::repeat_n(trace_record(row), *count)),
+    );
+    write_buffered_records(
+        records.enumerate(),
+        dest,
+        |_, record, dest| write_trace_record(record, dest),
+        |_, record, bytes: &mut [u8; size_of::<TraceRecord>()]| {
+            bytes.copy_from_slice(record.as_flattened())
+        },
+    )
+}
+
+// A batch is always smaller than the writer's buffer and ends at or before its
+// next flush boundary. A failed flush therefore belongs to its first record.
+fn write_buffered_records<const N: usize, R, W: std::io::Write>(
+    mut records: impl Iterator<Item = (usize, R)>,
+    dest: &mut std::io::BufWriter<W>,
+    write_fields: impl Fn(usize, R, &mut std::io::BufWriter<W>) -> Result<(), WriteError>,
+    encode: impl Fn(usize, R, &mut [u8; N]),
+) -> Result<(), EncodeTraceError> {
+    if dest.capacity() <= BATCH_RECORDS * N
+        || dest.capacity() % N != 0
+        || dest.buffer().len() % N != 0
     {
-        for (i, entry) in prefix.iter().enumerate() {
-            write_trace_entry(&relocate(entry), dest).map_err(|e| EncodeTraceError(i, e))?;
-        }
-        if let Some((entry, count)) = repeated {
-            for i in prefix.len()..prefix.len() + count {
-                write_trace_entry(entry, dest).map_err(|e| EncodeTraceError(i, e))?;
-            }
-        }
-        return Ok(());
+        return records.try_for_each(|(i, row)| {
+            write_fields(i, row, dest).map_err(|e| EncodeTraceError(i, e))
+        });
     }
-    let encode = |entry: &RelocatedTraceEntry, output: &mut [u8]| {
-        output[..REGISTER_BYTES].copy_from_slice(&(entry.ap as u64).to_le_bytes());
-        output[REGISTER_BYTES..2 * REGISTER_BYTES]
-            .copy_from_slice(&(entry.fp as u64).to_le_bytes());
-        output[2 * REGISTER_BYTES..].copy_from_slice(&(entry.pc as u64).to_le_bytes());
-    };
-    let mut bytes = [0; BATCH_BYTES];
-    for (batch_index, entries) in prefix.chunks(TRACE_BATCH_ENTRIES).enumerate() {
-        for (entry, output) in entries.iter().zip(bytes.chunks_exact_mut(ENTRY_BYTES)) {
-            encode(&relocate(entry), output);
-        }
-        // A batch fits or starts at a full buffer, so a failed flush has the same entry index.
-        dest.write_all(&bytes[..entries.len() * ENTRY_BYTES])
-            .map_err(|e| EncodeTraceError(batch_index * TRACE_BATCH_ENTRIES, e))?;
-    }
-    if let Some((row, count)) = repeated {
-        for record in bytes.chunks_exact_mut(ENTRY_BYTES) {
-            encode(row, record);
-        }
-        let mut i = prefix.len();
-        let end = i + count;
-        while i < end {
-            let mut chunk = (end - i).min(TRACE_BATCH_ENTRIES);
-            // A partial prefix can end between batch boundaries. Fill the existing
-            // buffer before starting a new batch so failures retain their row index.
-            let room = (dest.capacity() - dest.buffer().len()) / ENTRY_BYTES;
-            if room != 0 {
-                chunk = chunk.min(room);
-            }
-            dest.write_all(&bytes[..chunk * ENTRY_BYTES])
-                .map_err(|e| EncodeTraceError(i, e))?;
-            i += chunk;
-        }
+    let mut block = [[0; N]; BATCH_RECORDS];
+    while let Some((first, row)) = records.next() {
+        let room = (dest.capacity() - dest.buffer().len()) / N;
+        let limit = if room == 0 {
+            BATCH_RECORDS
+        } else {
+            room.min(BATCH_RECORDS)
+        };
+        encode(first, row, &mut block[0]);
+        let mut len = 1;
+        records
+            .by_ref()
+            .take(limit - 1)
+            .for_each(|(position, row)| {
+                encode(position, row, &mut block[len]);
+                len += 1;
+            });
+        dest.write_all(block[..len].as_flattened())
+            .map_err(|e| EncodeTraceError(first, e))?;
     }
     Ok(())
 }
@@ -632,14 +634,21 @@ pub fn write_encoded_memory(
 ) -> Result<(), EncodeTraceError> {
     for (i, memory_cell) in relocated_memory.iter().enumerate() {
         if let Some(value) = memory_cell {
-            dest.write_all(&(i as u64).to_le_bytes())
-                .map_err(|e| EncodeTraceError(i, e))?;
-            dest.write_all(&value.to_bytes_le())
+            write_memory_entry(i, || value.to_bytes_le(), dest)
                 .map_err(|e| EncodeTraceError(i, e))?;
         }
     }
 
     Ok(())
+}
+
+fn write_memory_entry(
+    address: usize,
+    value: impl FnOnce() -> [u8; 32],
+    dest: &mut impl BinaryWrite,
+) -> Result<(), WriteError> {
+    dest.write_all(&(address as u64).to_le_bytes())?;
+    dest.write_all(&value())
 }
 
 #[cfg(test)]

@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn n_input_cells_enum() {
         let builtin: BuiltinRunner = SegmentArenaBuiltinRunner::new(true).into();
-        assert_eq!(builtin.n_input_cells(), ARENA_BUILTIN_SIZE)
+        assert_eq!(builtin.instance_cell_counts().1, ARENA_BUILTIN_SIZE)
     }
 
     #[test]

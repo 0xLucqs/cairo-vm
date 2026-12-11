@@ -162,6 +162,7 @@ impl FrameTransfer {
         vm: &mut VirtualMachine,
         plan: &Plan,
         stack_builtin: bool,
+        max_steps: usize,
     ) -> Option<()> {
         let ap = vm.run_context.ap;
         if stack_builtin || vm.run_context.fp != ap {
@@ -172,7 +173,7 @@ impl FrameTransfer {
             return None;
         }
         let mut room = ((stack.capacity() - ap) / self.width)
-            .min((usize::MAX - vm.current_step) / self.rows)
+            .min((usize::MAX - vm.current_step).min(max_steps) / self.rows)
             .min(MAX_FRAMES_PER_BATCH);
         if let Some(trace) = &vm.trace {
             if (plan.max_pc | ap) > u32::MAX as usize {
@@ -269,8 +270,7 @@ impl FrameTransfer {
                     word.mark_accessed();
                 }
             }
-            let (lo, hi) = vm.rc_limits.unwrap_or(plan.limits);
-            vm.rc_limits = Some((lo.min(plan.limits.0), hi.max(plan.limits.1)));
+            vm.record_offset_range(plan.limits);
         }
         if let Some(trace) = &mut vm.trace {
             trace.push_program_frames(

@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
 };
 
-use super::trace_prefix::{ProgramRow, TracePrefix, TraceRows};
+use super::trace_prefix::{ProgramRow, TracePrefix};
 
 /// Recorded instructions followed by a logical run of identical proof-padding rows.
 /// The slice API materializes the full trace once and keeps its allocation for later writes.
@@ -46,32 +46,24 @@ impl TraceStorage {
         self.capacity
     }
 
-    fn check_full_capacity(&self) {
-        // This panic is recoverable. Keep the compact prefix and padding tail
-        // installed until the full row layout has passed Vec's size check.
+    fn materialize(&self) -> Vec<TraceEntry> {
+        // Check before taking the prefix so a recoverable capacity overflow
+        // leaves both the stored rows and logical padding intact.
         assert!(
             std::alloc::Layout::array::<TraceEntry>(self.capacity).is_ok(),
             "capacity overflow"
         );
+        let mut rows = self.prefix.take().into_full(self.capacity);
+        if let Some(row) = &self.tail {
+            rows.resize(self.len, row.clone());
+        }
+        rows
     }
 
-    fn take_recording(&mut self) -> TracePrefix {
-        if let Some(full) = self.expanded.take() {
-            self.tail = None;
-            return TracePrefix::Full(full);
-        }
-        if self.tail.is_some() {
-            self.check_full_capacity();
-        }
-        let prefix = self.prefix.take();
-        match self.tail.take() {
-            None => prefix,
-            Some(row) => {
-                let mut full = prefix.into_full(self.capacity);
-                full.resize(self.len, row);
-                TracePrefix::Full(full)
-            }
-        }
+    fn resume_recording(&mut self) {
+        let full = self.expanded.take().unwrap_or_else(|| self.materialize());
+        self.tail = None;
+        self.prefix.set(TracePrefix::Full(full));
     }
 
     #[inline]
@@ -162,11 +154,8 @@ impl TraceStorage {
             }
             self.len += 1;
         } else {
-            let mut prefix = self.take_recording();
-            prefix.push(entry);
-            self.len += 1;
-            self.capacity = prefix.capacity();
-            self.prefix.set(prefix);
+            self.resume_recording();
+            self.push(entry);
         }
     }
 
@@ -176,31 +165,28 @@ impl TraceStorage {
             return;
         }
         if self.expanded.get().is_some() || self.tail.as_ref().is_some_and(|prior| *prior != row) {
-            let prefix = self.take_recording();
-            self.prefix.set(prefix);
+            self.resume_recording();
         }
         self.tail = Some(row);
         self.len += count;
     }
 
-    pub(crate) fn parts(&mut self) -> (TraceRows<'_>, Option<(&TraceEntry, usize)>) {
-        if let Some(full) = self.expanded.get() {
-            return (TraceRows::Full(full), None);
+    pub(crate) fn parts(&mut self) -> (&TracePrefix, Option<(&TraceEntry, usize)>) {
+        if self.expanded.get().is_some() {
+            self.resume_recording();
         }
         let prefix = self.prefix.get_mut();
         (
-            prefix.rows(),
+            prefix,
             self.tail.as_ref().map(|row| (row, self.len - prefix.len())),
         )
     }
 
-    pub(crate) fn into_parts(self) -> (TracePrefix, Option<(TraceEntry, usize)>) {
-        if let Some(full) = self.expanded.into_inner() {
-            return (TracePrefix::Full(full), None);
-        }
-        let prefix = self.prefix.into_inner();
-        let repeated = self.tail.map(|row| (row, self.len - prefix.len()));
-        (prefix, repeated)
+    pub(crate) fn into_prefix(self) -> TracePrefix {
+        self.expanded
+            .into_inner()
+            .map(TracePrefix::Full)
+            .unwrap_or_else(|| self.prefix.into_inner())
     }
 
     #[cfg(test)]
@@ -213,14 +199,7 @@ impl Deref for TraceStorage {
     type Target = [TraceEntry];
 
     fn deref(&self) -> &[TraceEntry] {
-        self.expanded.get_or_init(|| {
-            self.check_full_capacity();
-            let mut rows = self.prefix.take().into_full(self.capacity);
-            if let Some(row) = &self.tail {
-                rows.resize(self.len, row.clone());
-            }
-            rows
-        })
+        self.expanded.get_or_init(|| self.materialize())
     }
 }
 
@@ -283,7 +262,10 @@ mod tests {
         let TracePrefix::Program(recorded) = trace.prefix.get_mut() else {
             unreachable!()
         };
-        assert!(recorded.plain_rows().is_none());
+        assert!(
+            recorded.capacity() > 1000,
+            "frames should retain the omitted rows as logical capacity"
+        );
         assert_eq!(trace.parts().0.iter().collect::<Vec<_>>(), expected);
         assert!(trace
             .parts()

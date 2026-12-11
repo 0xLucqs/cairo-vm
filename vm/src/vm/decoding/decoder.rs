@@ -187,11 +187,7 @@ pub fn decode_instruction(encoded_instr: u128) -> Result<Instruction, VirtualMac
 }
 
 fn decode_offset(offset: u128) -> isize {
-    let vectorized_offset: [u8; 16] = offset.to_le_bytes();
-    let offset_16b_encoded = u16::from_le_bytes([vectorized_offset[0], vectorized_offset[1]]);
-    let complement_const = 0x8000u16;
-    let (offset_16b, _) = offset_16b_encoded.overflowing_sub(complement_const);
-    isize::from(offset_16b as i16)
+    isize::from((offset as u16).wrapping_sub(0x8000) as i16)
 }
 
 /// The instructions that are supported by the VM and by the Stwo prover.
@@ -239,281 +235,126 @@ pub const fn classify_instruction(instruction: &Instruction) -> Option<Supported
         return None;
     }
 
-    match *instruction {
-        // ret.
-        Instruction {
-            off0: -2,
-            off1: -1,
-            off2: -1,
-            dst_register: Register::FP,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::FP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Jump,
-            ap_update: ApUpdate::Regular,
-            fp_update: _,
-            opcode: Opcode::Ret,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::Ret),
+    let standard_ap_update = matches!(instruction.ap_update, ApUpdate::Regular | ApUpdate::Add1);
+    let unused_dst = matches!(instruction.dst_register, Register::FP) && instruction.off0 == -1;
+    let unused_op0 = matches!(instruction.op0_register, Register::FP) && instruction.off1 == -1;
 
-        // add ap.
-        Instruction {
-            off0: -1,
-            off1: -1,
-            off2: _,
-            dst_register: Register::FP,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Add,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => {
-            // ap += imm.
-            // ap += [ap/fp + off2].
-            Some(SupportedInstruction::AddAp)
+    match (instruction.opcode, instruction.opcode_extension) {
+        (Opcode::Ret, OpcodeExtension::Stone) => match *instruction {
+            Instruction {
+                off0: -2,
+                off1: -1,
+                off2: -1,
+                dst_register: Register::FP,
+                op0_register: Register::FP,
+                op1_addr: Op1Addr::FP,
+                res: Res::Op1,
+                pc_update: PcUpdate::Jump,
+                ap_update: ApUpdate::Regular,
+                ..
+            } => Some(SupportedInstruction::Ret),
+            _ => None,
+        },
+        (Opcode::Call, OpcodeExtension::Stone) => match *instruction {
+            Instruction {
+                off0: 0,
+                off1: 1,
+                off2: 1,
+                dst_register: Register::AP,
+                op0_register: Register::AP,
+                op1_addr: Op1Addr::Imm,
+                res: Res::Op1,
+                pc_update: PcUpdate::JumpRel,
+                ap_update: ApUpdate::Add2,
+                ..
+            } => Some(SupportedInstruction::CallRelImm),
+            Instruction {
+                off0: 0,
+                off1: 1,
+                dst_register: Register::AP,
+                op0_register: Register::AP,
+                op1_addr: Op1Addr::FP | Op1Addr::AP,
+                res: Res::Op1,
+                pc_update: PcUpdate::Jump,
+                ap_update: ApUpdate::Add2,
+                ..
+            } => Some(SupportedInstruction::CallAbs),
+            _ => None,
+        },
+        (Opcode::NOp, OpcodeExtension::Stone) => {
+            match (instruction.pc_update, instruction.res, instruction.op1_addr) {
+                (PcUpdate::Regular, Res::Op1, Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP)
+                    if unused_dst
+                        && unused_op0
+                        && matches!(instruction.ap_update, ApUpdate::Add) =>
+                {
+                    Some(SupportedInstruction::AddAp)
+                }
+                (PcUpdate::JumpRel, Res::Op1, Op1Addr::Imm)
+                    if unused_dst && unused_op0 && instruction.off2 == 1 && standard_ap_update =>
+                {
+                    Some(SupportedInstruction::JumpRelImm)
+                }
+                (PcUpdate::JumpRel, Res::Op1, Op1Addr::FP | Op1Addr::AP)
+                    if unused_dst && unused_op0 && standard_ap_update =>
+                {
+                    Some(SupportedInstruction::JumpRel)
+                }
+                (PcUpdate::Jump, Res::Op1, Op1Addr::Op0) if unused_dst && standard_ap_update => {
+                    Some(SupportedInstruction::JumpDoubleDeref)
+                }
+                (PcUpdate::Jump, Res::Op1, Op1Addr::FP | Op1Addr::AP)
+                    if unused_dst && unused_op0 && standard_ap_update =>
+                {
+                    Some(SupportedInstruction::JumpAbs)
+                }
+                (PcUpdate::Jnz, Res::Unconstrained, Op1Addr::Imm)
+                    if unused_op0 && instruction.off2 == 1 && standard_ap_update =>
+                {
+                    Some(SupportedInstruction::Jnz)
+                }
+                _ => None,
+            }
         }
-
-        // jump rel imm.
-        Instruction {
-            off0: -1,
-            off1: -1,
-            off2: 1,
-            dst_register: Register::FP,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::Imm,
-            res: Res::Op1,
-            pc_update: PcUpdate::JumpRel,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::JumpRelImm),
-
-        // jump rel [ap/fp + off2].
-        Instruction {
-            off0: -1,
-            off1: -1,
-            off2: _,
-            dst_register: Register::FP,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::JumpRel,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::JumpRel),
-
-        // jump abs [[ap/fp + off1] + off2].
-        Instruction {
-            off0: -1,
-            off1: _,
-            off2: _,
-            dst_register: Register::FP,
-            op0_register: _,
-            op1_addr: Op1Addr::Op0,
-            res: Res::Op1,
-            pc_update: PcUpdate::Jump,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::JumpDoubleDeref),
-
-        // jump abs [ap/fp + off2].
-        Instruction {
-            off0: -1,
-            off1: -1,
-            off2: _,
-            dst_register: Register::FP,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Jump,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::JumpAbs),
-
-        // call rel imm.
-        Instruction {
-            off0: 0,
-            off1: 1,
-            off2: 1,
-            dst_register: Register::AP,
-            op0_register: Register::AP,
-            op1_addr: Op1Addr::Imm,
-            res: Res::Op1,
-            pc_update: PcUpdate::JumpRel,
-            ap_update: ApUpdate::Add2,
-            fp_update: _,
-            opcode: Opcode::Call,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::CallRelImm),
-
-        // call abs [ap/fp + off2].
-        Instruction {
-            off0: 0,
-            off1: 1,
-            off2: _,
-            dst_register: Register::AP,
-            op0_register: Register::AP,
-            op1_addr: Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Jump,
-            ap_update: ApUpdate::Add2,
-            fp_update: _,
-            opcode: Opcode::Call,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::CallAbs),
-
-        // jnz.
-        Instruction {
-            off0: _,
-            off1: -1,
-            off2: 1,
-            dst_register: _,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::Imm,
-            res: Res::Unconstrained,
-            pc_update: PcUpdate::Jnz,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Stone,
-        } => {
-            // jump rel imm if [ap/fp + off0] != 0.
-            Some(SupportedInstruction::Jnz)
+        (Opcode::AssertEq, OpcodeExtension::Stone) => {
+            if !matches!(instruction.pc_update, PcUpdate::Regular) || !standard_ap_update {
+                return None;
+            }
+            match (instruction.res, instruction.op1_addr) {
+                (Res::Op1, Op1Addr::Imm) if unused_op0 && instruction.off2 == 1 => {
+                    Some(SupportedInstruction::AssertEqImm)
+                }
+                (Res::Op1, Op1Addr::Op0) => Some(SupportedInstruction::AssertEqDoubleDeref),
+                (Res::Op1, Op1Addr::FP | Op1Addr::AP) if unused_op0 => {
+                    Some(SupportedInstruction::AssertEq)
+                }
+                (Res::Mul, Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP) => {
+                    Some(SupportedInstruction::Mul)
+                }
+                (Res::Add, Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP) => {
+                    Some(SupportedInstruction::Add)
+                }
+                _ => None,
+            }
         }
-
-        // [ap/fp + off0] = imm.
-        Instruction {
-            off0: _,
-            off1: -1,
-            off2: 1,
-            dst_register: _,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::Imm,
-            res: Res::Op1,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::AssertEqImm),
-
-        // [ap/fp + off0] = [[ap/fp + off1] + off2].
-        Instruction {
-            off0: _,
-            off1: _,
-            off2: _,
-            dst_register: _,
-            op0_register: _,
-            op1_addr: Op1Addr::Op0,
-            res: Res::Op1,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::AssertEqDoubleDeref),
-
-        // [ap/fp + off0] = [ap/fp + off2].
-        Instruction {
-            off0: _,
-            off1: -1,
-            off2: _,
-            dst_register: _,
-            op0_register: Register::FP,
-            op1_addr: Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::Stone,
-        } => Some(SupportedInstruction::AssertEq),
-
-        // mul.
-        Instruction {
-            off0: _,
-            off1: _,
-            off2: _,
-            dst_register: _,
-            op0_register: _,
-            op1_addr: Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP,
-            res: Res::Mul,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::Stone,
-        } => {
-            // [ap/fp + off0] = [ap/fp + off1] * imm.
-            // [ap/fp + off0] = [ap/fp + off1] * [ap/fp + off2].
-            Some(SupportedInstruction::Mul)
+        (Opcode::NOp, OpcodeExtension::Blake | OpcodeExtension::BlakeFinalize)
+            if matches!(instruction.op1_addr, Op1Addr::FP | Op1Addr::AP)
+                && matches!(instruction.res, Res::Op1)
+                && matches!(instruction.pc_update, PcUpdate::Regular)
+                && standard_ap_update =>
+        {
+            Some(SupportedInstruction::Blake)
         }
-
-        // add.
-        Instruction {
-            off0: _,
-            off1: _,
-            off2: _,
-            dst_register: _,
-            op0_register: _,
-            op1_addr: Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP,
-            res: Res::Add,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::Stone,
-        } => {
-            // [ap/fp + off0] = [ap/fp + off1] + imm.
-            // [ap/fp + off0] = [ap/fp + off1] + [ap/fp + off2].
-            Some(SupportedInstruction::Add)
-        }
-
-        // Blake.
-        Instruction {
-            off0: _,
-            off1: _,
-            off2: _,
-            dst_register: _,
-            op0_register: _,
-            op1_addr: Op1Addr::FP | Op1Addr::AP,
-            res: Res::Op1,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::NOp,
-            opcode_extension: OpcodeExtension::Blake | OpcodeExtension::BlakeFinalize,
-        } => Some(SupportedInstruction::Blake),
-
-        // QM31 add mul.
-        Instruction {
-            off0: _,
-            off1: _,
-            off2: _,
-            dst_register: _,
-            op0_register: _,
-            op1_addr: Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP,
-            res: Res::Add | Res::Mul,
-            pc_update: PcUpdate::Regular,
-            ap_update: ApUpdate::Regular | ApUpdate::Add1,
-            fp_update: _,
-            opcode: Opcode::AssertEq,
-            opcode_extension: OpcodeExtension::QM31Operation,
-        } => {
-            // [ap/fp + off0] = [ap/fp + off1] +/* [ap/fp/pc + off2]
+        (Opcode::AssertEq, OpcodeExtension::QM31Operation)
+            if matches!(
+                instruction.op1_addr,
+                Op1Addr::Imm | Op1Addr::FP | Op1Addr::AP
+            ) && matches!(instruction.res, Res::Add | Res::Mul)
+                && matches!(instruction.pc_update, PcUpdate::Regular)
+                && standard_ap_update =>
+        {
             Some(SupportedInstruction::QM31AddMul)
         }
-
         _ => None,
     }
 }

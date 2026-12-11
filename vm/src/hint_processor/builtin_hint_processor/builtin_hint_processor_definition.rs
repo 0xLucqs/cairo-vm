@@ -198,282 +198,160 @@ impl HintProcessorLogic for BuiltinHintProcessor {
         exec_scopes: &mut ExecutionScopes,
         hint_data: &Box<dyn Any>,
     ) -> Result<(), HintError> {
-        let hint_data = hint_data
+        let HintProcessorData {
+            code,
+            ids_data,
+            ap_tracking,
+            constants,
+            ..
+        } = hint_data
             .downcast_ref::<HintProcessorData>()
             .ok_or(HintError::WrongHintData)?;
-        let constants = hint_data.constants.as_ref();
-
-        if let Some(hint_func) = self.extra_hints.get(&hint_data.code) {
-            return hint_func.0(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            );
+        let constants = constants.as_ref();
+        if let Some(hint_func) = self.extra_hints.get(code) {
+            return hint_func.0(vm, exec_scopes, ids_data, ap_tracking, constants);
         }
-        match &*hint_data.code {
+        match code.as_str() {
             hint_code::ADD_SEGMENT => add_segment(vm),
-            hint_code::IS_NN => is_nn(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::IS_NN_OUT_OF_RANGE => {
-                is_nn_out_of_range(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::IS_NN => is_nn(vm, ids_data, ap_tracking),
+            hint_code::IS_NN_OUT_OF_RANGE => is_nn_out_of_range(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_LE_FELT => {
+                assert_le_felt(vm, exec_scopes, ids_data, ap_tracking, constants)
             }
-            hint_code::ASSERT_LE_FELT => assert_le_felt(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
             hint_code::ASSERT_LE_FELT_EXCLUDED_2 => assert_le_felt_excluded_2(exec_scopes),
             hint_code::ASSERT_LE_FELT_EXCLUDED_1 => assert_le_felt_excluded_1(vm, exec_scopes),
             hint_code::ASSERT_LE_FELT_EXCLUDED_0 => assert_le_felt_excluded_0(vm, exec_scopes),
-            hint_code::IS_LE_FELT => is_le_felt(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::ASSERT_250_BITS => {
-                assert_250_bit(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
-            }
-            hint_code::IS_250_BITS => is_250_bits(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::IS_ADDR_BOUNDED => {
-                is_addr_bounded(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
-            }
-            hint_code::IS_POSITIVE => is_positive(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::SPLIT_INT_ASSERT_RANGE => {
-                split_int_assert_range(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::SPLIT_INT => split_int(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::ASSERT_NOT_EQUAL => {
-                assert_not_equal(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::ASSERT_NN => assert_nn(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::SQRT => sqrt(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::ASSERT_NOT_ZERO => {
-                assert_not_zero(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::IS_QUAD_RESIDUE => {
-                is_quad_residue(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::IS_LE_FELT => is_le_felt(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_250_BITS => assert_250_bit(vm, ids_data, ap_tracking, constants),
+            hint_code::IS_250_BITS => is_250_bits(vm, ids_data, ap_tracking),
+            hint_code::IS_ADDR_BOUNDED => is_addr_bounded(vm, ids_data, ap_tracking, constants),
+            hint_code::IS_POSITIVE => is_positive(vm, ids_data, ap_tracking),
+            hint_code::SPLIT_INT_ASSERT_RANGE => split_int_assert_range(vm, ids_data, ap_tracking),
+            hint_code::SPLIT_INT => split_int(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_NOT_EQUAL => assert_not_equal(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_NN => assert_nn(vm, ids_data, ap_tracking),
+            hint_code::SQRT => sqrt(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_NOT_ZERO => assert_not_zero(vm, ids_data, ap_tracking),
+            hint_code::IS_QUAD_RESIDUE => is_quad_residue(vm, ids_data, ap_tracking),
             hint_code::VM_EXIT_SCOPE => exit_scope(exec_scopes),
             hint_code::MEMCPY_ENTER_SCOPE => {
-                memcpy_enter_scope(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                memcpy_enter_scope(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::MEMSET_ENTER_SCOPE => {
-                memset_enter_scope(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                memset_enter_scope(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::MEMCPY_CONTINUE_COPYING => memset_step_loop(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                "continue_copying",
-            ),
-            hint_code::MEMSET_CONTINUE_LOOP => memset_step_loop(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                "continue_loop",
-            ),
-            hint_code::SPLIT_FELT => {
-                split_felt(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+            hint_code::MEMCPY_CONTINUE_COPYING => {
+                memset_step_loop(vm, exec_scopes, ids_data, ap_tracking, "continue_copying")
             }
-            hint_code::UNSIGNED_DIV_REM => {
-                unsigned_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::MEMSET_CONTINUE_LOOP => {
+                memset_step_loop(vm, exec_scopes, ids_data, ap_tracking, "continue_loop")
             }
-            hint_code::SIGNED_DIV_REM => {
-                signed_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::ASSERT_LT_FELT => {
-                assert_lt_felt(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::FIND_ELEMENT => {
-                find_element(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::SPLIT_FELT => split_felt(vm, ids_data, ap_tracking, constants),
+            hint_code::UNSIGNED_DIV_REM => unsigned_div_rem(vm, ids_data, ap_tracking),
+            hint_code::SIGNED_DIV_REM => signed_div_rem(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_LT_FELT => assert_lt_felt(vm, ids_data, ap_tracking),
+            hint_code::FIND_ELEMENT => find_element(vm, exec_scopes, ids_data, ap_tracking),
             hint_code::SEARCH_SORTED_LOWER => {
-                search_sorted_lower(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                search_sorted_lower(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::POW => pow(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::SET_ADD => set_add(vm, &hint_data.ids_data, &hint_data.ap_tracking),
+            hint_code::POW => pow(vm, ids_data, ap_tracking),
+            hint_code::SET_ADD => set_add(vm, ids_data, ap_tracking),
             hint_code::DICT_NEW => dict_new(vm, exec_scopes),
-            hint_code::DICT_READ => {
-                dict_read(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::DICT_READ => dict_read(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::DICT_WRITE => dict_write(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::DEFAULT_DICT_NEW => default_dict_new(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::SQUASH_DICT_INNER_FIRST_ITERATION => {
+                squash_dict_inner_first_iteration(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::DICT_WRITE => {
-                dict_write(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::DEFAULT_DICT_NEW => {
-                default_dict_new(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::SQUASH_DICT_INNER_FIRST_ITERATION => squash_dict_inner_first_iteration(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
             hint_code::USORT_ENTER_SCOPE => usort_enter_scope(exec_scopes),
-            hint_code::USORT_BODY => {
-                usort_body(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::USORT_VERIFY => {
-                verify_usort(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::USORT_BODY => usort_body(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::USORT_VERIFY => verify_usort(vm, exec_scopes, ids_data, ap_tracking),
             hint_code::USORT_VERIFY_MULTIPLICITY_ASSERT => verify_multiplicity_assert(exec_scopes),
-            hint_code::USORT_VERIFY_MULTIPLICITY_BODY => verify_multiplicity_body(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
-            hint_code::BLAKE2S_COMPUTE => {
-                compute_blake2s(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::USORT_VERIFY_MULTIPLICITY_BODY => {
+                verify_multiplicity_body(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::VERIFY_ZERO_V1 | hint_code::VERIFY_ZERO_V2 => verify_zero(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                &SECP_P,
-            ),
-            hint_code::VERIFY_ZERO_V3 => verify_zero(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                &SECP_P_V2,
-            ),
-            hint_code::VERIFY_ZERO_EXTERNAL_SECP => verify_zero_with_external_const(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::BLAKE2S_COMPUTE => compute_blake2s(vm, ids_data, ap_tracking),
+            hint_code::VERIFY_ZERO_V1 | hint_code::VERIFY_ZERO_V2 => {
+                verify_zero(vm, exec_scopes, ids_data, ap_tracking, &SECP_P)
+            }
+            hint_code::VERIFY_ZERO_V3 => {
+                verify_zero(vm, exec_scopes, ids_data, ap_tracking, &SECP_P_V2)
+            }
+            hint_code::VERIFY_ZERO_EXTERNAL_SECP => {
+                verify_zero_with_external_const(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::NONDET_BIGINT3_V1 | hint_code::NONDET_BIGINT3_V2 => {
-                nondet_bigint3(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                nondet_bigint3(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::REDUCE_V1 => {
-                reduce_v1(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::REDUCE_V2 => {
-                reduce_v2(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::REDUCE_ED25519 => {
-                ed25519_reduce(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::REDUCE_V1 => reduce_v1(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::REDUCE_V2 => reduce_v2(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::REDUCE_ED25519 => ed25519_reduce(vm, exec_scopes, ids_data, ap_tracking),
             hint_code::BLAKE2S_FINALIZE | hint_code::BLAKE2S_FINALIZE_V2 => {
-                finalize_blake2s(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                finalize_blake2s(vm, ids_data, ap_tracking)
             }
-            hint_code::BLAKE2S_FINALIZE_V3 => {
-                finalize_blake2s_v3(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::BLAKE2S_ADD_UINT256 => {
-                blake2s_add_uint256(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::BLAKE2S_FINALIZE_V3 => finalize_blake2s_v3(vm, ids_data, ap_tracking),
+            hint_code::BLAKE2S_ADD_UINT256 => blake2s_add_uint256(vm, ids_data, ap_tracking),
             hint_code::BLAKE2S_ADD_UINT256_BIGEND => {
-                blake2s_add_uint256_bigend(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                blake2s_add_uint256_bigend(vm, ids_data, ap_tracking)
             }
             hint_code::IS_LESS_THAN_63_BITS_AND_NOT_END => {
-                is_less_than_63_bits_and_not_end(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                is_less_than_63_bits_and_not_end(vm, ids_data, ap_tracking)
             }
-            hint_code::BLAKE2S_UNPACK_FELTS => {
-                blake2s_unpack_felts(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::BLAKE2S_UNPACK_FELTS => blake2s_unpack_felts(vm, ids_data, ap_tracking),
+            hint_code::UNSAFE_KECCAK => unsafe_keccak(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::UNSAFE_KECCAK_FINALIZE => unsafe_keccak_finalize(vm, ids_data, ap_tracking),
+            hint_code::SQUASH_DICT_INNER_SKIP_LOOP => {
+                squash_dict_inner_skip_loop(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::UNSAFE_KECCAK => {
-                unsafe_keccak(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::UNSAFE_KECCAK_FINALIZE => {
-                unsafe_keccak_finalize(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::SQUASH_DICT_INNER_SKIP_LOOP => squash_dict_inner_skip_loop(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
             hint_code::SQUASH_DICT_INNER_CHECK_ACCESS_INDEX => {
-                squash_dict_inner_check_access_index(
-                    vm,
-                    exec_scopes,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
-                )
+                squash_dict_inner_check_access_index(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::SQUASH_DICT_INNER_CONTINUE_LOOP => squash_dict_inner_continue_loop(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::SQUASH_DICT_INNER_CONTINUE_LOOP => {
+                squash_dict_inner_continue_loop(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::SQUASH_DICT_INNER_ASSERT_LEN_KEYS => {
                 squash_dict_inner_assert_len_keys(exec_scopes)
             }
             hint_code::SQUASH_DICT_INNER_LEN_ASSERT => squash_dict_inner_len_assert(exec_scopes),
             hint_code::SQUASH_DICT_INNER_USED_ACCESSES_ASSERT => {
-                squash_dict_inner_used_accesses_assert(
-                    vm,
-                    exec_scopes,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
-                )
+                squash_dict_inner_used_accesses_assert(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::SQUASH_DICT_INNER_NEXT_KEY => squash_dict_inner_next_key(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
-            hint_code::SQUASH_DICT => {
-                squash_dict(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::SQUASH_DICT_INNER_NEXT_KEY => {
+                squash_dict_inner_next_key(vm, exec_scopes, ids_data, ap_tracking)
             }
+            hint_code::SQUASH_DICT => squash_dict(vm, exec_scopes, ids_data, ap_tracking),
             hint_code::VM_ENTER_SCOPE => enter_scope(exec_scopes),
-            hint_code::DICT_UPDATE => {
-                dict_update(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::DICT_UPDATE => dict_update(vm, exec_scopes, ids_data, ap_tracking),
             hint_code::DICT_SQUASH_COPY_DICT => {
-                dict_squash_copy_dict(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                dict_squash_copy_dict(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::DICT_SQUASH_UPDATE_PTR => {
-                dict_squash_update_ptr(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                dict_squash_update_ptr(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::UINT256_ADD => {
-                uint256_add(vm, &hint_data.ids_data, &hint_data.ap_tracking, false)
-            }
-            hint_code::UINT256_ADD_LOW => {
-                uint256_add(vm, &hint_data.ids_data, &hint_data.ap_tracking, true)
-            }
-            hint_code::UINT128_ADD => uint128_add(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::UINT256_SUB => uint256_sub(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::SPLIT_64 => split_64(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::UINT256_SQRT => {
-                uint256_sqrt(vm, &hint_data.ids_data, &hint_data.ap_tracking, false)
-            }
-            hint_code::UINT256_SQRT_FELT => {
-                uint256_sqrt(vm, &hint_data.ids_data, &hint_data.ap_tracking, true)
-            }
-            hint_code::UINT256_SIGNED_NN => {
-                uint256_signed_nn(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::UINT256_ADD => uint256_add(vm, ids_data, ap_tracking, false),
+            hint_code::UINT256_ADD_LOW => uint256_add(vm, ids_data, ap_tracking, true),
+            hint_code::UINT128_ADD => uint128_add(vm, ids_data, ap_tracking),
+            hint_code::UINT256_SUB => uint256_sub(vm, ids_data, ap_tracking),
+            hint_code::SPLIT_64 => split_64(vm, ids_data, ap_tracking),
+            hint_code::UINT256_SQRT => uint256_sqrt(vm, ids_data, ap_tracking, false),
+            hint_code::UINT256_SQRT_FELT => uint256_sqrt(vm, ids_data, ap_tracking, true),
+            hint_code::UINT256_SIGNED_NN => uint256_signed_nn(vm, ids_data, ap_tracking),
             hint_code::UINT256_UNSIGNED_DIV_REM => {
-                uint256_unsigned_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                uint256_unsigned_div_rem(vm, ids_data, ap_tracking)
             }
             hint_code::UINT256_EXPANDED_UNSIGNED_DIV_REM => {
-                uint256_expanded_unsigned_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                uint256_expanded_unsigned_div_rem(vm, ids_data, ap_tracking)
             }
-            hint_code::BIGINT_TO_UINT256 => {
-                bigint_to_uint256(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
-            }
+            hint_code::BIGINT_TO_UINT256 => bigint_to_uint256(vm, ids_data, ap_tracking, constants),
             hint_code::IS_ZERO_PACK_V1 | hint_code::IS_ZERO_PACK_V2 => {
-                is_zero_pack(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                is_zero_pack(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::IS_ZERO_NONDET | hint_code::IS_ZERO_INT => is_zero_nondet(vm, exec_scopes),
             hint_code::IS_ZERO_PACK_EXTERNAL_SECP_V1 | hint_code::IS_ZERO_PACK_EXTERNAL_SECP_V2 => {
-                is_zero_pack_external_secp(
-                    vm,
-                    exec_scopes,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
-                )
+                is_zero_pack_external_secp(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::IS_ZERO_PACK_ED25519 => {
-                ed25519_is_zero_pack(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                ed25519_is_zero_pack(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::IS_ZERO_ASSIGN_SCOPE_VARS => is_zero_assign_scope_variables(exec_scopes),
             hint_code::IS_ZERO_ASSIGN_SCOPE_VARS_EXTERNAL_SECP => {
@@ -482,56 +360,33 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::IS_ZERO_ASSIGN_SCOPE_VARS_ED25519 => {
                 ed25519_is_zero_assign_scope_vars(exec_scopes)
             }
-            hint_code::DIV_MOD_N_PACKED_DIVMOD_V1 => div_mod_n_packed_divmod(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
-            hint_code::GET_FELT_BIT_LENGTH => {
-                get_felt_bitlenght(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::DIV_MOD_N_PACKED_DIVMOD_V1 => {
+                div_mod_n_packed_divmod(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::BIGINT_PACK_DIV_MOD => bigint_pack_div_mod_hint(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::GET_FELT_BIT_LENGTH => get_felt_bitlenght(vm, ids_data, ap_tracking),
+            hint_code::BIGINT_PACK_DIV_MOD => {
+                bigint_pack_div_mod_hint(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::BIGINT_SAFE_DIV => {
-                bigint_safe_div_hint(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                bigint_safe_div_hint(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::DIV_MOD_N_PACKED_DIVMOD_EXTERNAL_N => div_mod_n_packed_external_n(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::DIV_MOD_N_PACKED_DIVMOD_EXTERNAL_N => {
+                div_mod_n_packed_external_n(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::DIV_MOD_N_SAFE_DIV => div_mod_n_safe_div(exec_scopes, "a", "b", 0),
             hint_code::DIV_MOD_N_SAFE_DIV_PLUS_ONE => div_mod_n_safe_div(exec_scopes, "a", "b", 1),
-            hint_code::GET_POINT_FROM_X => get_point_from_x(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
-            hint_code::EC_NEGATE => ec_negate_import_secp_p(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
-            hint_code::EC_NEGATE_EMBEDDED_SECP => ec_negate_embedded_secp_p(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::GET_POINT_FROM_X => {
+                get_point_from_x(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
+            hint_code::EC_NEGATE => ec_negate_import_secp_p(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::EC_NEGATE_EMBEDDED_SECP => {
+                ec_negate_embedded_secp_p(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::EC_DOUBLE_SLOPE_V1 => compute_doubling_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point",
                 &CAIRO_PRIME,
                 &SECP_P,
@@ -540,8 +395,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::EC_DOUBLE_SLOPE_V2 => compute_doubling_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point",
                 &CAIRO_PRIME,
                 &SECP_P_V2,
@@ -550,8 +405,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::EC_DOUBLE_SLOPE_V3 => compute_doubling_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "pt",
                 &CAIRO_PRIME,
                 &SECP_P,
@@ -560,8 +415,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::EC_DOUBLE_SLOPE_V4 => compute_doubling_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point",
                 SECP256R1_P.magnitude(),
                 &SECP256R1_P,
@@ -570,36 +425,33 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::EC_DOUBLE_SLOPE_V5 => compute_doubling_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point",
                 &CAIRO_PRIME,
                 &SECP256R1_P,
                 &SECP256R1_ALPHA,
             ),
-            hint_code::EC_DOUBLE_SLOPE_EXTERNAL_CONSTS => compute_doubling_slope_external_consts(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::EC_DOUBLE_SLOPE_EXTERNAL_CONSTS => {
+                compute_doubling_slope_external_consts(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::COMPUTE_SLOPE_V1 => compute_slope_and_assing_secp_p(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point0",
                 "point1",
                 &SECP_P,
             ),
             hint_code::SQUARE_SLOPE_X_MOD_P => {
-                square_slope_minus_xs(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                square_slope_minus_xs(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::COMPUTE_SLOPE_V2 => compute_slope_and_assing_secp_p(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point0",
                 "point1",
                 &SECP_P_V2,
@@ -607,8 +459,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::COMPUTE_SLOPE_SECP256R1_V1 => compute_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point0",
                 "point1",
                 "SECP_P",
@@ -616,8 +468,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::COMPUTE_SLOPE_SECP256R1_V2 => compute_slope(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "point0",
                 "point1",
                 "SECP256R1_P",
@@ -626,99 +478,60 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::COMPUTE_SLOPE_WHITELIST => compute_slope_and_assing_secp_p(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 "pt0",
                 "pt1",
                 &SECP_P,
             ),
-            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V1 => ec_double_assign_new_x(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                &SECP_P,
-                "point",
-            ),
-            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V2 => ec_double_assign_new_x_v2(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                "point",
-            ),
-            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V3 => ec_double_assign_new_x(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                &SECP_P_V2,
-                "point",
-            ),
-            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V4 => ec_double_assign_new_x(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                &SECP_P,
-                "pt",
-            ),
+            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V1 => {
+                ec_double_assign_new_x(vm, exec_scopes, ids_data, ap_tracking, &SECP_P, "point")
+            }
+            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V2 => {
+                ec_double_assign_new_x_v2(vm, exec_scopes, ids_data, ap_tracking, "point")
+            }
+            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V3 => {
+                ec_double_assign_new_x(vm, exec_scopes, ids_data, ap_tracking, &SECP_P_V2, "point")
+            }
+            hint_code::EC_DOUBLE_ASSIGN_NEW_X_V4 => {
+                ec_double_assign_new_x(vm, exec_scopes, ids_data, ap_tracking, &SECP_P, "pt")
+            }
             hint_code::EC_DOUBLE_ASSIGN_NEW_Y => ec_double_assign_new_y(exec_scopes),
-            hint_code::KECCAK_WRITE_ARGS => {
-                keccak_write_args(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::KECCAK_WRITE_ARGS => keccak_write_args(vm, ids_data, ap_tracking),
+            hint_code::COMPARE_BYTES_IN_WORD_NONDET => {
+                compare_bytes_in_word_nondet(vm, ids_data, ap_tracking, constants)
             }
-            hint_code::COMPARE_BYTES_IN_WORD_NONDET => compare_bytes_in_word_nondet(
-                vm,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
-            hint_code::SHA256_MAIN_CONSTANT_INPUT_LENGTH => sha256_main_constant_input_length(
-                vm,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
-            hint_code::SHA256_MAIN_ARBITRARY_INPUT_LENGTH => sha256_main_arbitrary_input_length(
-                vm,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
-            hint_code::SHA256_INPUT => {
-                sha256_input(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::SHA256_MAIN_CONSTANT_INPUT_LENGTH => {
+                sha256_main_constant_input_length(vm, ids_data, ap_tracking, constants)
             }
-            hint_code::SHA256_FINALIZE => {
-                sha256_finalize(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::SHA256_MAIN_ARBITRARY_INPUT_LENGTH => {
+                sha256_main_arbitrary_input_length(vm, ids_data, ap_tracking, constants)
             }
+            hint_code::SHA256_INPUT => sha256_input(vm, ids_data, ap_tracking),
+            hint_code::SHA256_FINALIZE => sha256_finalize(vm, ids_data, ap_tracking),
             hint_code::CAIRO_KECCAK_INPUT_IS_FULL_WORD => {
-                cairo_keccak_is_full_word(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                cairo_keccak_is_full_word(vm, ids_data, ap_tracking)
             }
             hint_code::COMPARE_KECCAK_FULL_RATE_IN_BYTES_NONDET => {
-                compare_keccak_full_rate_in_bytes_nondet(
-                    vm,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
-                    constants,
-                )
+                compare_keccak_full_rate_in_bytes_nondet(vm, ids_data, ap_tracking, constants)
             }
             hint_code::BLOCK_PERMUTATION | hint_code::BLOCK_PERMUTATION_WHITELIST_V1 => {
-                block_permutation_v1(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+                block_permutation_v1(vm, ids_data, ap_tracking, constants)
             }
             hint_code::BLOCK_PERMUTATION_WHITELIST_V2 => {
-                block_permutation_v2(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+                block_permutation_v2(vm, ids_data, ap_tracking, constants)
             }
             hint_code::CAIRO_KECCAK_FINALIZE_V1 => {
-                cairo_keccak_finalize_v1(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+                cairo_keccak_finalize_v1(vm, ids_data, ap_tracking, constants)
             }
             hint_code::CAIRO_KECCAK_FINALIZE_V2 => {
-                cairo_keccak_finalize_v2(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+                cairo_keccak_finalize_v2(vm, ids_data, ap_tracking, constants)
             }
             hint_code::FAST_EC_ADD_ASSIGN_NEW_X => fast_ec_add_assign_new_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 &SECP_P,
                 "point0",
                 "point1",
@@ -726,8 +539,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::FAST_EC_ADD_ASSIGN_NEW_X_V2 => fast_ec_add_assign_new_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 &SECP_P_V2,
                 "point0",
                 "point1",
@@ -735,199 +548,121 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             hint_code::FAST_EC_ADD_ASSIGN_NEW_X_V3 => fast_ec_add_assign_new_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 &SECP_P,
                 "pt0",
                 "pt1",
             ),
             hint_code::FAST_EC_ADD_ASSIGN_NEW_Y => fast_ec_add_assign_new_y(exec_scopes),
-            hint_code::EC_MUL_INNER => {
-                ec_mul_inner(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::RELOCATE_SEGMENT => {
-                relocate_segment(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::TEMPORARY_ARRAY => {
-                temporary_array(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::VERIFY_ECDSA_SIGNATURE => {
-                verify_ecdsa_signature(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::SPLIT_OUTPUT_0 => {
-                split_output(vm, &hint_data.ids_data, &hint_data.ap_tracking, 0)
-            }
-            hint_code::SPLIT_OUTPUT_1 => {
-                split_output(vm, &hint_data.ids_data, &hint_data.ap_tracking, 1)
-            }
-            hint_code::SPLIT_INPUT_3 => {
-                split_input(vm, &hint_data.ids_data, &hint_data.ap_tracking, 3, 1)
-            }
-            hint_code::SPLIT_INPUT_6 => {
-                split_input(vm, &hint_data.ids_data, &hint_data.ap_tracking, 6, 2)
-            }
-            hint_code::SPLIT_INPUT_9 => {
-                split_input(vm, &hint_data.ids_data, &hint_data.ap_tracking, 9, 3)
-            }
-            hint_code::SPLIT_INPUT_12 => {
-                split_input(vm, &hint_data.ids_data, &hint_data.ap_tracking, 12, 4)
-            }
-            hint_code::SPLIT_INPUT_15 => {
-                split_input(vm, &hint_data.ids_data, &hint_data.ap_tracking, 15, 5)
-            }
-            hint_code::SPLIT_N_BYTES => {
-                split_n_bytes(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
-            }
+            hint_code::EC_MUL_INNER => ec_mul_inner(vm, ids_data, ap_tracking),
+            hint_code::RELOCATE_SEGMENT => relocate_segment(vm, ids_data, ap_tracking),
+            hint_code::TEMPORARY_ARRAY => temporary_array(vm, ids_data, ap_tracking),
+            hint_code::VERIFY_ECDSA_SIGNATURE => verify_ecdsa_signature(vm, ids_data, ap_tracking),
+            hint_code::SPLIT_OUTPUT_0 => split_output(vm, ids_data, ap_tracking, 0),
+            hint_code::SPLIT_OUTPUT_1 => split_output(vm, ids_data, ap_tracking, 1),
+            hint_code::SPLIT_INPUT_3 => split_input(vm, ids_data, ap_tracking, 3, 1),
+            hint_code::SPLIT_INPUT_6 => split_input(vm, ids_data, ap_tracking, 6, 2),
+            hint_code::SPLIT_INPUT_9 => split_input(vm, ids_data, ap_tracking, 9, 3),
+            hint_code::SPLIT_INPUT_12 => split_input(vm, ids_data, ap_tracking, 12, 4),
+            hint_code::SPLIT_INPUT_15 => split_input(vm, ids_data, ap_tracking, 15, 5),
+            hint_code::SPLIT_N_BYTES => split_n_bytes(vm, ids_data, ap_tracking, constants),
             hint_code::SPLIT_OUTPUT_MID_LOW_HIGH => {
-                split_output_mid_low_high(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                split_output_mid_low_high(vm, ids_data, ap_tracking)
             }
-            hint_code::NONDET_N_GREATER_THAN_10 => {
-                n_greater_than_10(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::NONDET_N_GREATER_THAN_2 => {
-                n_greater_than_2(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::NONDET_ELEMENTS_OVER_TEN => {
-                elements_over_x(vm, &hint_data.ids_data, &hint_data.ap_tracking, 10)
-            }
-            hint_code::NONDET_ELEMENTS_OVER_TWO => {
-                elements_over_x(vm, &hint_data.ids_data, &hint_data.ap_tracking, 2)
-            }
-            hint_code::RANDOM_EC_POINT => {
-                random_ec_point_hint(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::NONDET_N_GREATER_THAN_10 => n_greater_than_10(vm, ids_data, ap_tracking),
+            hint_code::NONDET_N_GREATER_THAN_2 => n_greater_than_2(vm, ids_data, ap_tracking),
+            hint_code::NONDET_ELEMENTS_OVER_TEN => elements_over_x(vm, ids_data, ap_tracking, 10),
+            hint_code::NONDET_ELEMENTS_OVER_TWO => elements_over_x(vm, ids_data, ap_tracking, 2),
+            hint_code::RANDOM_EC_POINT => random_ec_point_hint(vm, ids_data, ap_tracking),
             hint_code::CHAINED_EC_OP_RANDOM_EC_POINT => {
-                chained_ec_op_random_ec_point_hint(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                chained_ec_op_random_ec_point_hint(vm, ids_data, ap_tracking)
             }
-            hint_code::RECOVER_Y => recover_y_hint(vm, &hint_data.ids_data, &hint_data.ap_tracking),
+            hint_code::RECOVER_Y => recover_y_hint(vm, ids_data, ap_tracking),
             hint_code::PACK_MODN_DIV_MODN => {
-                pack_modn_div_modn(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                pack_modn_div_modn(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::XS_SAFE_DIV => div_mod_n_safe_div(exec_scopes, "x", "s", 0),
             hint_code::UINT384_UNSIGNED_DIV_REM => {
-                uint384_unsigned_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                uint384_unsigned_div_rem(vm, ids_data, ap_tracking)
             }
-            hint_code::UINT384_SPLIT_128 => {
-                uint384_split_128(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::UINT384_SPLIT_128 => uint384_split_128(vm, ids_data, ap_tracking),
             hint_code::ADD_NO_UINT384_CHECK => {
-                add_no_uint384_check(vm, &hint_data.ids_data, &hint_data.ap_tracking, constants)
+                add_no_uint384_check(vm, ids_data, ap_tracking, constants)
             }
-            hint_code::UINT384_SQRT => {
-                uint384_sqrt(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::UINT384_SQRT => uint384_sqrt(vm, ids_data, ap_tracking),
             hint_code::UNSIGNED_DIV_REM_UINT768_BY_UINT384
             | hint_code::UNSIGNED_DIV_REM_UINT768_BY_UINT384_STRIPPED => {
-                unsigned_div_rem_uint768_by_uint384(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                unsigned_div_rem_uint768_by_uint384(vm, ids_data, ap_tracking)
             }
             hint_code::SUB_REDUCED_A_AND_REDUCED_B => {
-                sub_reduced_a_and_reduced_b(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                sub_reduced_a_and_reduced_b(vm, ids_data, ap_tracking)
             }
-            hint_code::UINT384_GET_SQUARE_ROOT => {
-                u384_get_square_root(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::UINT256_GET_SQUARE_ROOT => {
-                u256_get_square_root(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::UINT384_SIGNED_NN => {
-                uint384_signed_nn(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::UINT384_DIV => uint384_div(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::UINT256_MUL_DIV_MOD => {
-                uint256_mul_div_mod(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::UINT384_GET_SQUARE_ROOT => u384_get_square_root(vm, ids_data, ap_tracking),
+            hint_code::UINT256_GET_SQUARE_ROOT => u256_get_square_root(vm, ids_data, ap_tracking),
+            hint_code::UINT384_SIGNED_NN => uint384_signed_nn(vm, ids_data, ap_tracking),
+            hint_code::UINT384_DIV => uint384_div(vm, ids_data, ap_tracking),
+            hint_code::UINT256_MUL_DIV_MOD => uint256_mul_div_mod(vm, ids_data, ap_tracking),
             hint_code::IMPORT_SECP256R1_ALPHA => import_secp256r1_alpha(exec_scopes),
             hint_code::IMPORT_SECP256R1_N => import_secp256r1_n(exec_scopes),
             hint_code::UINT512_UNSIGNED_DIV_REM => {
-                uint512_unsigned_div_rem(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                uint512_unsigned_div_rem(vm, ids_data, ap_tracking)
             }
-            hint_code::HI_MAX_BITLEN => {
-                hi_max_bitlen(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::QUAD_BIT => quad_bit(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::INV_MOD_P_UINT256 => {
-                inv_mod_p_uint256(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::INV_MOD_P_UINT512 => {
-                inv_mod_p_uint512(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::DI_BIT => di_bit(vm, &hint_data.ids_data, &hint_data.ap_tracking),
+            hint_code::HI_MAX_BITLEN => hi_max_bitlen(vm, ids_data, ap_tracking),
+            hint_code::QUAD_BIT => quad_bit(vm, ids_data, ap_tracking),
+            hint_code::INV_MOD_P_UINT256 => inv_mod_p_uint256(vm, ids_data, ap_tracking),
+            hint_code::INV_MOD_P_UINT512 => inv_mod_p_uint512(vm, ids_data, ap_tracking),
+            hint_code::DI_BIT => di_bit(vm, ids_data, ap_tracking),
             hint_code::EXAMPLE_BLAKE2S_COMPRESS => {
-                example_blake2s_compress(vm, &hint_data.ids_data, &hint_data.ap_tracking)
+                example_blake2s_compress(vm, ids_data, ap_tracking)
             }
-            hint_code::EC_RECOVER_DIV_MOD_N_PACKED => ec_recover_divmod_n_packed(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-            ),
+            hint_code::EC_RECOVER_DIV_MOD_N_PACKED => {
+                ec_recover_divmod_n_packed(vm, exec_scopes, ids_data, ap_tracking)
+            }
             hint_code::EC_RECOVER_SUB_A_B => {
-                ec_recover_sub_a_b(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                ec_recover_sub_a_b(vm, exec_scopes, ids_data, ap_tracking)
             }
-            hint_code::A_B_BITAND_1 => {
-                a_b_bitand_1(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::ASSERT_LE_FELT_V_0_6 => {
-                assert_le_felt_v_0_6(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
-            hint_code::ASSERT_LE_FELT_V_0_8 => {
-                assert_le_felt_v_0_8(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::A_B_BITAND_1 => a_b_bitand_1(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_LE_FELT_V_0_6 => assert_le_felt_v_0_6(vm, ids_data, ap_tracking),
+            hint_code::ASSERT_LE_FELT_V_0_8 => assert_le_felt_v_0_8(vm, ids_data, ap_tracking),
             hint_code::EC_RECOVER_PRODUCT_MOD => {
-                ec_recover_product_mod(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+                ec_recover_product_mod(vm, exec_scopes, ids_data, ap_tracking)
             }
             hint_code::EC_RECOVER_PRODUCT_DIV_M => ec_recover_product_div_m(exec_scopes),
-            hint_code::SPLIT_XX => split_xx(vm, &hint_data.ids_data, &hint_data.ap_tracking),
-            hint_code::RUN_P_CIRCUIT => {
-                run_p_mod_circuit(vm, &hint_data.ids_data, &hint_data.ap_tracking)
-            }
+            hint_code::SPLIT_XX => split_xx(vm, ids_data, ap_tracking),
+            hint_code::RUN_P_CIRCUIT => run_p_mod_circuit(vm, ids_data, ap_tracking),
             hint_code::RUN_P_CIRCUIT_WITH_LARGE_BATCH_SIZE => {
-                run_p_mod_circuit_with_large_batch_size(
-                    vm,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
-                    constants,
-                )
+                run_p_mod_circuit_with_large_batch_size(vm, ids_data, ap_tracking, constants)
             }
             #[cfg(feature = "test_utils")]
             hint_code::SKIP_NEXT_INSTRUCTION => skip_next_instruction(vm),
             #[cfg(feature = "test_utils")]
-            hint_code::PRINT_FELT => print_felt(vm, &hint_data.ids_data, &hint_data.ap_tracking),
+            hint_code::PRINT_FELT => print_felt(vm, ids_data, ap_tracking),
             #[cfg(feature = "test_utils")]
-            hint_code::PRINT_ARR => print_array(vm, &hint_data.ids_data, &hint_data.ap_tracking),
+            hint_code::PRINT_ARR => print_array(vm, ids_data, ap_tracking),
             #[cfg(feature = "test_utils")]
-            hint_code::PRINT_DICT => {
-                print_dict(vm, exec_scopes, &hint_data.ids_data, &hint_data.ap_tracking)
+            hint_code::PRINT_DICT => print_dict(vm, exec_scopes, ids_data, ap_tracking),
+            hint_code::EXCESS_BALANCE => {
+                excess_balance_hint(vm, ids_data, ap_tracking, constants, exec_scopes)
             }
-            hint_code::EXCESS_BALANCE => excess_balance_hint(
-                vm,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-                exec_scopes,
-            ),
             #[cfg(feature = "cairo-0-secp-hints")]
-            cairo0_hints::COMPUTE_Q_MOD_PRIME => cairo0_hints::compute_q_mod_prime(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
+            cairo0_hints::COMPUTE_Q_MOD_PRIME => {
+                cairo0_hints::compute_q_mod_prime(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
             #[cfg(feature = "cairo-0-secp-hints")]
             cairo0_hints::COMPUTE_IDS_HIGH_LOW => cairo0_hints::compute_ids_high_low(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
             ),
             #[cfg(feature = "cairo-0-secp-hints")]
             cairo0_hints::SECP_DOUBLE_ASSIGN_NEW_X => cairo0_hints::secp_double_assign_new_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
                 SECP256R1_P.magnitude(),
             ),
@@ -935,8 +670,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             cairo0_hints::SECP_DOUBLE_ASSIGN_NEW_X_V2 => cairo0_hints::secp_double_assign_new_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
                 &CAIRO_PRIME,
             ),
@@ -944,49 +679,41 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             cairo0_hints::FAST_SECP_ADD_ASSIGN_NEW_Y => cairo0_hints::fast_secp_add_assign_new_y(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
             ),
             #[cfg(feature = "cairo-0-secp-hints")]
             cairo0_hints::COMPUTE_VALUE_DIV_MOD => cairo0_hints::compute_value_div_mod(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
             ),
             #[cfg(feature = "cairo-0-secp-hints")]
-            cairo0_hints::GENERATE_NIBBLES => cairo0_hints::generate_nibbles(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
+            cairo0_hints::GENERATE_NIBBLES => {
+                cairo0_hints::generate_nibbles(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
 
             #[cfg(feature = "cairo-0-secp-hints")]
             cairo0_hints::WRITE_NIBBLES_TO_MEM => cairo0_hints::write_nibbles_to_mem(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
             ),
             #[cfg(feature = "cairo-0-secp-hints")]
-            cairo0_hints::IS_ON_CURVE_2 => cairo0_hints::is_on_curve_2(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
+            cairo0_hints::IS_ON_CURVE_2 => {
+                cairo0_hints::is_on_curve_2(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
             #[cfg(feature = "cairo-0-secp-hints")]
             cairo0_hints::SECP_R1_GET_POINT_FROM_X => cairo0_hints::r1_get_point_from_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
                 SECP256R1_P.magnitude(),
             ),
@@ -995,34 +722,26 @@ impl HintProcessorLogic for BuiltinHintProcessor {
             cairo0_hints::SECP_R1_GET_POINT_FROM_X_V2 => cairo0_hints::r1_get_point_from_x(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
                 &CAIRO_PRIME,
             ),
 
             #[cfg(feature = "cairo-0-secp-hints")]
-            cairo0_hints::SECP_REDUCE => cairo0_hints::reduce_value(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
+            cairo0_hints::SECP_REDUCE => {
+                cairo0_hints::reduce_value(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
             #[cfg(feature = "cairo-0-secp-hints")]
-            cairo0_hints::SECP_REDUCE_X => cairo0_hints::reduce_x(
-                vm,
-                exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
-                constants,
-            ),
+            cairo0_hints::SECP_REDUCE_X => {
+                cairo0_hints::reduce_x(vm, exec_scopes, ids_data, ap_tracking, constants)
+            }
             #[cfg(feature = "cairo-0-data-availability-hints")]
             super::kzg_da::WRITE_DIVMOD_SEGMENT => super::kzg_da::write_div_mod_segment(
                 vm,
                 exec_scopes,
-                &hint_data.ids_data,
-                &hint_data.ap_tracking,
+                ids_data,
+                ap_tracking,
                 constants,
             ),
             #[cfg(feature = "test_utils")]
@@ -1030,8 +749,8 @@ impl HintProcessorLogic for BuiltinHintProcessor {
                 super::simulated_builtins::get_simulated_builtin_base(
                     vm,
                     exec_scopes,
-                    &hint_data.ids_data,
-                    &hint_data.ap_tracking,
+                    ids_data,
+                    ap_tracking,
                     constants,
                 )
             }
@@ -1042,6 +761,14 @@ impl HintProcessorLogic for BuiltinHintProcessor {
 }
 
 impl ResourceTracker for BuiltinHintProcessor {
+    fn block_step_budget(&mut self) -> Option<&mut usize> {
+        if self.extra_hints.is_empty() {
+            self.run_resources.block_step_budget()
+        } else {
+            None
+        }
+    }
+
     fn allows_unmetered_blocks(&self) -> bool {
         // The built-in handlers use write-once VM memory. An extra hint can replace the
         // whole machine, reset access bits, or change already decoded program memory.

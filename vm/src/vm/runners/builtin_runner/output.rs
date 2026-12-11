@@ -48,37 +48,10 @@ impl OutputBuiltinRunner {
         self.included = included;
     }
 
-    pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
-        self.base = segments.add().segment_index as usize // segments.add() always returns a positive index
-    }
-
-    pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
-        if self.included {
-            vec![MaybeRelocatable::from((self.base as isize, 0))]
-        } else {
-            vec![]
-        }
-    }
-
-    pub fn base(&self) -> usize {
-        self.base
-    }
+    standard_segment!(1);
 
     pub fn get_allocated_memory_units(&self, _vm: &VirtualMachine) -> Result<usize, MemoryError> {
         Ok(0)
-    }
-
-    pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
-        segments
-            .get_segment_used_size(self.base)
-            .ok_or(MemoryError::MissingSegmentUsedSizes)
-    }
-
-    pub fn get_used_instances(
-        &self,
-        segments: &MemorySegmentManager,
-    ) -> Result<usize, MemoryError> {
-        self.get_used_cells(segments)
     }
 
     pub fn final_stack(
@@ -86,35 +59,16 @@ impl OutputBuiltinRunner {
         segments: &MemorySegmentManager,
         pointer: Relocatable,
     ) -> Result<Relocatable, RunnerError> {
-        if self.included {
-            let stop_pointer_addr = (pointer - 1)
-                .map_err(|_| RunnerError::NoStopPointer(Box::new(BuiltinName::output)))?;
-            let stop_pointer = segments
-                .memory
-                .get_relocatable(stop_pointer_addr)
-                .map_err(|_| RunnerError::NoStopPointer(Box::new(BuiltinName::output)))?;
-            if self.base as isize != stop_pointer.segment_index {
-                return Err(RunnerError::InvalidStopPointerIndex(Box::new((
-                    BuiltinName::output,
-                    stop_pointer,
-                    self.base,
-                ))));
-            }
-            let stop_ptr = stop_pointer.offset;
-            let used = self.get_used_cells(segments).map_err(RunnerError::Memory)?;
-            if stop_ptr != used {
-                return Err(RunnerError::InvalidStopPointer(Box::new((
-                    BuiltinName::output,
-                    Relocatable::from((self.base as isize, used)),
-                    Relocatable::from((self.base as isize, stop_ptr)),
-                ))));
-            }
-            self.stop_ptr = Some(stop_ptr);
-            Ok(stop_pointer_addr)
-        } else {
-            self.stop_ptr = Some(0);
-            Ok(pointer)
-        }
+        let (pointer, stop) = super::checked_final_stack(
+            segments,
+            pointer,
+            self.included,
+            BuiltinName::output,
+            self.base,
+            || self.get_used_cells(segments),
+        )?;
+        self.stop_ptr = Some(stop);
+        Ok(pointer)
     }
 
     pub fn add_attribute(&mut self, name: String, value: Vec<usize>) {

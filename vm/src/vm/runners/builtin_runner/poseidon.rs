@@ -10,7 +10,6 @@ use crate::vm::errors::runner_errors::RunnerError;
 use crate::vm::vm_memory::memory::Memory;
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 use crate::Felt252;
-use num_integer::div_ceil;
 use starknet_types_core::hash::Poseidon;
 use std::cell::RefCell;
 
@@ -34,21 +33,7 @@ impl PoseidonBuiltinRunner {
         }
     }
 
-    pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
-        self.base = segments.add().segment_index as usize // segments.add() always returns a positive index
-    }
-
-    pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
-        if self.included {
-            vec![MaybeRelocatable::from((self.base as isize, 0))]
-        } else {
-            vec![]
-        }
-    }
-
-    pub fn base(&self) -> usize {
-        self.base
-    }
+    standard_segment!(CELLS_PER_POSEIDON);
 
     pub fn ratio(&self) -> Option<u32> {
         self.ratio
@@ -91,44 +76,20 @@ impl PoseidonBuiltinRunner {
         Ok(Some(state[output].into()))
     }
 
-    pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
-        segments
-            .get_segment_used_size(self.base())
-            .ok_or(MemoryError::MissingSegmentUsedSizes)
-    }
-
-    pub fn get_used_instances(
-        &self,
-        segments: &MemorySegmentManager,
-    ) -> Result<usize, MemoryError> {
-        let used_cells = self.get_used_cells(segments)?;
-        Ok(div_ceil(used_cells, CELLS_PER_POSEIDON as usize))
-    }
-
     pub fn air_private_input(&self, memory: &Memory) -> Vec<PrivateInput> {
-        let mut private_inputs = vec![];
-        if let Some(segment) = memory.data.get(self.base) {
-            let segment_len = segment.len();
-            for (index, off) in (0..segment_len)
-                .step_by(CELLS_PER_POSEIDON as usize)
-                .enumerate()
-            {
-                // Add the input cells of each poseidon instance to the private inputs
-                if let (Ok(input_s0), Ok(input_s1), Ok(input_s2)) = (
-                    memory.get_integer((self.base as isize, off).into()),
-                    memory.get_integer((self.base as isize, off + 1).into()),
-                    memory.get_integer((self.base as isize, off + 2).into()),
-                ) {
-                    private_inputs.push(PrivateInput::PoseidonState(PrivateInputPoseidonState {
-                        index,
-                        input_s0: *input_s0,
-                        input_s1: *input_s1,
-                        input_s2: *input_s2,
-                    }))
-                }
-            }
-        }
-        private_inputs
+        super::integer_private_inputs(
+            memory,
+            self.base,
+            CELLS_PER_POSEIDON,
+            |index, [input_s0, input_s1, input_s2]| {
+                PrivateInput::PoseidonState(PrivateInputPoseidonState {
+                    index,
+                    input_s0,
+                    input_s1,
+                    input_s2,
+                })
+            },
+        )
     }
 }
 

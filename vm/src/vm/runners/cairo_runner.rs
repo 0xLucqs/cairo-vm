@@ -136,6 +136,13 @@ pub trait ResourceTracker {
         false
     }
 
+    /// Opt in to compiled blocks when this counter accounts for every step and
+    /// the step callbacks have no other effects. The same program and access
+    /// invariants as for unmetered blocks must hold for the entire invocation.
+    fn block_step_budget(&mut self) -> Option<&mut usize> {
+        None
+    }
+
     /// Returns true if there are no more steps left to run
     fn consumed(&self) -> bool {
         false
@@ -161,11 +168,12 @@ impl RunResources {
 }
 
 impl ResourceTracker for RunResources {
+    fn block_step_budget(&mut self) -> Option<&mut usize> {
+        self.n_steps.as_mut()
+    }
+
     fn consumed(&self) -> bool {
-        if self.n_steps == Some(0) {
-            return true;
-        }
-        false
+        self.n_steps == Some(0)
     }
 
     fn consume_step(&mut self) {
@@ -759,23 +767,7 @@ impl CairoRunner {
         references: &[HintReference],
         hint_executor: &mut dyn HintProcessor,
     ) -> Result<Vec<Box<dyn Any>>, VirtualMachineError> {
-        self.program
-            .shared_program_data
-            .hints_collection
-            .iter_hints()
-            .map(|hint| {
-                hint_executor
-                    .compile_hint(
-                        &hint.code,
-                        &hint.flow_tracking_data.ap_tracking,
-                        &hint.flow_tracking_data.reference_ids,
-                        references,
-                        &hint.accessible_scopes,
-                        self.program.constants.clone(),
-                    )
-                    .map_err(|_| VirtualMachineError::CompileHintFail(hint.code.clone().into()))
-            })
-            .collect()
+        RunHints::compile_data(&self.program, references, hint_executor)
     }
 
     pub fn get_constants(&self) -> &HashMap<String, Felt252> {
@@ -792,41 +784,38 @@ impl CairoRunner {
         address: Relocatable,
         hint_processor: &mut dyn HintProcessor,
     ) -> Result<(), VirtualMachineError> {
-        let references = &self.program.shared_program_data.reference_manager;
-        let mut hints = RunHints::new(
-            self.get_hint_data(references, hint_processor)?,
-            &self
-                .program
-                .shared_program_data
-                .hints_collection
-                .hints_ranges,
-        );
+        let mut hints = RunHints::for_program(&self.program, hint_processor)?;
         #[cfg(feature = "test_utils")]
         self.vm.execute_before_first_step(&hints.datas)?;
-        let mut blocks = hint_processor
-            .allows_unmetered_blocks()
+        let unlimited = hint_processor.allows_unmetered_blocks();
+        let mut blocks = (unlimited || hint_processor.block_step_budget().is_some())
             .then(crate::vm::vm_core::BlockEngine::default);
         #[cfg(feature = "test_utils")]
         if self.vm.hooks.is_some() {
             blocks = None;
         }
-        let squash_loops = if blocks.is_some() && hint_processor.supports_builtin_squash_dict() {
-            squash_dict::SquashLoops::recognize(&self.vm, &hints, address)
-        } else {
-            squash_dict::SquashLoops::default()
-        };
+        let squash_loops =
+            if unlimited && blocks.is_some() && hint_processor.supports_builtin_squash_dict() {
+                squash_dict::SquashLoops::recognize(&self.vm, &hints, address)
+            } else {
+                squash_dict::SquashLoops::default()
+            };
         while self.vm.get_pc() != address && !hint_processor.consumed() {
             if let Some(engine) = &mut blocks {
-                if engine.run(&mut self.vm, address, &hints)? {
-                    continue;
+                if unlimited {
+                    if engine.run(&mut self.vm, address, &hints)?
+                        || squash_loops.try_run(&mut self.vm, &mut self.exec_scopes, &hints)
+                    {
+                        continue;
+                    }
+                } else if let Some(remaining) = hint_processor.block_step_budget() {
+                    if engine.run_with_budget(&mut self.vm, address, &hints, remaining)? {
+                        continue;
+                    }
                 }
-                if squash_loops.try_run(&mut self.vm, &mut self.exec_scopes, &hints) {
-                    continue;
-                }
-            }
-            if self
+            } else if self
                 .vm
-                .run_hint_free_region(address, &hints, hint_processor)?
+                .run_metered_region(address, &hints, hint_processor)?
             {
                 continue;
             }
@@ -858,15 +847,7 @@ impl CairoRunner {
         steps: usize,
         hint_processor: &mut dyn HintProcessor,
     ) -> Result<(), VirtualMachineError> {
-        let references = &self.program.shared_program_data.reference_manager;
-        let mut hints = RunHints::new(
-            self.get_hint_data(references, hint_processor)?,
-            &self
-                .program
-                .shared_program_data
-                .hints_collection
-                .hints_ranges,
-        );
+        let mut hints = RunHints::for_program(&self.program, hint_processor)?;
 
         let padding_pc = self.vm.get_pc();
         let mut try_padding =

@@ -28,6 +28,46 @@ use crate::vm::vm_core::VirtualMachine;
 use crate::vm::vm_memory::memory::{Memory, MemoryCell};
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 
+// These concrete runners expose the same inherent API for a segment starting at offset zero.
+// The arena initializes a header and accounts for it separately.
+macro_rules! standard_segment {
+    ($cells_per_instance:expr) => {
+        pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
+            self.base = segments.add().segment_index as usize;
+        }
+
+        pub fn base(&self) -> usize {
+            self.base
+        }
+
+        pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
+            if self.included {
+                vec![MaybeRelocatable::from((self.base as isize, 0))]
+            } else {
+                vec![]
+            }
+        }
+
+        pub fn get_used_cells(
+            &self,
+            segments: &MemorySegmentManager,
+        ) -> Result<usize, MemoryError> {
+            segments
+                .get_segment_used_size(self.base)
+                .ok_or(MemoryError::MissingSegmentUsedSizes)
+        }
+
+        pub fn get_used_instances(
+            &self,
+            segments: &MemorySegmentManager,
+        ) -> Result<usize, MemoryError> {
+            Ok(self
+                .get_used_cells(segments)?
+                .div_ceil($cells_per_instance as usize))
+        }
+    };
+}
+
 mod bitwise;
 mod ec_op;
 mod hash;
@@ -84,44 +124,93 @@ pub enum BuiltinRunner {
     Mod(ModBuiltinRunner),
 }
 
+macro_rules! with_builtin {
+    ($builtin:expr, $runner:ident => $body:expr) => {
+        match $builtin {
+            BuiltinRunner::Bitwise($runner) => $body,
+            BuiltinRunner::EcOp($runner) => $body,
+            BuiltinRunner::Hash($runner) => $body,
+            BuiltinRunner::Output($runner) => $body,
+            BuiltinRunner::RangeCheck($runner) => $body,
+            BuiltinRunner::RangeCheck96($runner) => $body,
+            BuiltinRunner::Keccak($runner) => $body,
+            BuiltinRunner::Signature($runner) => $body,
+            BuiltinRunner::Poseidon($runner) => $body,
+            BuiltinRunner::SegmentArena($runner) => $body,
+            BuiltinRunner::Mod($runner) => $body,
+        }
+    };
+}
+
+/// Collect instances whose full input prefix can be read as integers. Use regular memory reads
+/// so a temporary address with an integer relocation rule counts as an integer input.
+fn integer_private_inputs<const N: usize>(
+    memory: &Memory,
+    base: usize,
+    stride: u32,
+    make_input: impl Fn(usize, [crate::Felt252; N]) -> PrivateInput,
+) -> Vec<PrivateInput> {
+    let Some(segment) = memory.data.get(base) else {
+        return Vec::new();
+    };
+    (0..segment.len())
+        .step_by(stride as usize)
+        .enumerate()
+        .filter_map(|(index, start)| {
+            let mut values = [crate::Felt252::ZERO; N];
+            for (offset, value) in values.iter_mut().enumerate() {
+                *value = *memory
+                    .get_integer((base as isize, start + offset).into())
+                    .ok()?;
+            }
+            Some(make_input(index, values))
+        })
+        .collect()
+}
+
+/// Read and validate the stop pointer before publishing it. Computing the expected offset
+/// can fail when segment sizes are unavailable, so it follows stack and segment validation.
+fn checked_final_stack(
+    segments: &MemorySegmentManager,
+    pointer: Relocatable,
+    included: bool,
+    name: BuiltinName,
+    base: usize,
+    expected_offset: impl FnOnce() -> Result<usize, MemoryError>,
+) -> Result<(Relocatable, usize), RunnerError> {
+    if !included {
+        return Ok((pointer, 0));
+    }
+    let missing = || RunnerError::NoStopPointer(Box::new(name));
+    let addr = (pointer - 1).map_err(|_| missing())?;
+    let stop = segments
+        .memory
+        .get_relocatable(addr)
+        .map_err(|_| missing())?;
+    if stop.segment_index != base as isize {
+        return Err(RunnerError::InvalidStopPointerIndex(Box::new((
+            name, stop, base,
+        ))));
+    }
+    let expected = expected_offset()?;
+    if stop.offset != expected {
+        return Err(RunnerError::InvalidStopPointer(Box::new((
+            name,
+            (base as isize, expected).into(),
+            stop,
+        ))));
+    }
+    Ok((addr, stop.offset))
+}
+
 impl BuiltinRunner {
     ///Creates the necessary segments for the builtin in the MemorySegmentManager and stores the first address on the builtin's base
     pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
-        match *self {
-            BuiltinRunner::Bitwise(ref mut bitwise) => bitwise.initialize_segments(segments),
-            BuiltinRunner::EcOp(ref mut ec) => ec.initialize_segments(segments),
-            BuiltinRunner::Hash(ref mut hash) => hash.initialize_segments(segments),
-            BuiltinRunner::Output(ref mut output) => output.initialize_segments(segments),
-            BuiltinRunner::RangeCheck(ref mut range_check) => {
-                range_check.initialize_segments(segments)
-            }
-            BuiltinRunner::RangeCheck96(ref mut range_check) => {
-                range_check.initialize_segments(segments)
-            }
-            BuiltinRunner::Keccak(ref mut keccak) => keccak.initialize_segments(segments),
-            BuiltinRunner::Signature(ref mut signature) => signature.initialize_segments(segments),
-            BuiltinRunner::Poseidon(ref mut poseidon) => poseidon.initialize_segments(segments),
-            BuiltinRunner::SegmentArena(ref mut segment_arena) => {
-                segment_arena.initialize_segments(segments)
-            }
-            BuiltinRunner::Mod(ref mut modulo) => modulo.initialize_segments(segments),
-        }
+        with_builtin!(self, runner => runner.initialize_segments(segments))
     }
 
     pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
-        match *self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.initial_stack(),
-            BuiltinRunner::EcOp(ref ec) => ec.initial_stack(),
-            BuiltinRunner::Hash(ref hash) => hash.initial_stack(),
-            BuiltinRunner::Output(ref output) => output.initial_stack(),
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.initial_stack(),
-            BuiltinRunner::RangeCheck96(ref range_check) => range_check.initial_stack(),
-            BuiltinRunner::Keccak(ref keccak) => keccak.initial_stack(),
-            BuiltinRunner::Signature(ref signature) => signature.initial_stack(),
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.initial_stack(),
-            BuiltinRunner::SegmentArena(ref segment_arena) => segment_arena.initial_stack(),
-            BuiltinRunner::Mod(ref modulo) => modulo.initial_stack(),
-        }
+        with_builtin!(self, runner => runner.initial_stack())
     }
 
     ///Returns the builtin's final stack
@@ -130,45 +219,26 @@ impl BuiltinRunner {
         segments: &MemorySegmentManager,
         pointer: Relocatable,
     ) -> Result<Relocatable, RunnerError> {
-        if let BuiltinRunner::Output(output) = self {
-            return output.final_stack(segments, pointer);
-        }
-        if self.included() {
-            let stop_pointer_addr =
-                (pointer - 1).map_err(|_| RunnerError::NoStopPointer(Box::new(self.name())))?;
-            let stop_pointer = segments
-                .memory
-                .get_relocatable(stop_pointer_addr)
-                .map_err(|_| RunnerError::NoStopPointer(Box::new(self.name())))?;
-            if self.base() as isize != stop_pointer.segment_index {
-                return Err(RunnerError::InvalidStopPointerIndex(Box::new((
-                    self.name(),
-                    stop_pointer,
-                    self.base(),
-                ))));
-            }
-            let stop_ptr = stop_pointer.offset;
-            let mut num_instances = self.get_used_instances(segments)?;
-            if matches!(self, BuiltinRunner::SegmentArena(_)) {
-                // SegmentArena builtin starts with one instance pre-loaded
-                // This is reflected in the builtin base's offset, but as we compare `stop_ptr.offset` agains `used`
-                // instead of comparing `stop_ptr` against `base + used` we need to account for the base offset (aka the pre-loaded instance) here
-                num_instances += 1;
-            }
-            let used = num_instances * self.cells_per_instance() as usize;
-            if stop_ptr != used {
-                return Err(RunnerError::InvalidStopPointer(Box::new((
-                    self.name(),
-                    Relocatable::from((self.base() as isize, used)),
-                    Relocatable::from((self.base() as isize, stop_ptr)),
-                ))));
-            }
-            self.set_stop_ptr(stop_ptr);
-            Ok(stop_pointer_addr)
-        } else {
-            self.set_stop_ptr(0);
-            Ok(pointer)
-        }
+        let (pointer, stop) = checked_final_stack(
+            segments,
+            pointer,
+            self.included(),
+            self.name(),
+            self.base(),
+            || {
+                if let Self::Output(output) = self {
+                    return output.get_used_cells(segments);
+                }
+                let mut instances = self.get_used_instances(segments)?;
+                if matches!(self, Self::SegmentArena(_)) {
+                    // The initial arena header occupies one instance before its stack base.
+                    instances += 1;
+                }
+                Ok(instances * self.cells_per_instance() as usize)
+            },
+        )?;
+        self.set_stop_ptr(stop);
+        Ok(pointer)
     }
 
     ///Returns the builtin's allocated memory units
@@ -184,87 +254,47 @@ impl BuiltinRunner {
         &self,
         vm: &VirtualMachine,
     ) -> Result<usize, memory_errors::MemoryError> {
-        match *self {
-            BuiltinRunner::Output(_) | BuiltinRunner::SegmentArena(_) => Ok(0),
-            _ => {
-                match self.ratio() {
-                    None => {
-                        // Dynamic layout has the exact number of instances it needs (up to a power of 2).
-                        let instances: usize =
-                            self.get_used_cells(&vm.segments)? / self.cells_per_instance() as usize;
-                        let needed_components = instances / self.instances_per_component() as usize;
-
-                        let components = if needed_components > 0 {
-                            needed_components.next_power_of_two()
-                        } else {
-                            0
-                        };
-                        Ok(self.instances_per_component() as usize * components)
-                    }
-                    // Dynamic layout allows for builtins with ratio 0
-                    Some(0) => Ok(0),
-                    Some(ratio) => {
-                        let min_step_num = (ratio * self.instances_per_component()) as usize;
-                        let min_step = if let Some(ratio_den) = self.ratio_den() {
-                            div_ceil(min_step_num, ratio_den as usize)
-                        } else {
-                            min_step_num
-                        };
-
-                        if vm.current_step < min_step {
-                            return Err(InsufficientAllocatedCellsError::MinStepNotReached(
-                                Box::new((min_step, self.name())),
-                            )
-                            .into());
-                        };
-
-                        let allocated_instances = if let Some(ratio_den) = self.ratio_den() {
-                            safe_div_usize(vm.current_step * ratio_den as usize, ratio as usize)
-                                .map_err(|_| MemoryError::ErrorCalculatingMemoryUnits)?
-                        } else {
-                            safe_div_usize(vm.current_step, ratio as usize)
-                                .map_err(|_| MemoryError::ErrorCalculatingMemoryUnits)?
-                        };
-                        Ok(allocated_instances)
-                    }
+        if matches!(self, Self::Output(_) | Self::SegmentArena(_)) {
+            return Ok(0);
+        }
+        let instances_per_component = self.instances_per_component();
+        match self.ratio() {
+            None => {
+                let instances =
+                    self.get_used_cells(&vm.segments)? / self.cells_per_instance() as usize;
+                let components = instances / instances_per_component as usize;
+                if components == 0 {
+                    return Ok(0);
                 }
+                Ok(instances_per_component as usize * components.next_power_of_two())
+            }
+            Some(0) => Ok(0),
+            Some(ratio) => {
+                let denominator = self.ratio_den().unwrap_or(1) as usize;
+                let min_step = div_ceil((ratio * instances_per_component) as usize, denominator);
+                if vm.current_step < min_step {
+                    return Err(
+                        InsufficientAllocatedCellsError::MinStepNotReached(Box::new((
+                            min_step,
+                            self.name(),
+                        )))
+                        .into(),
+                    );
+                }
+                safe_div_usize(vm.current_step * denominator, ratio as usize)
+                    .map_err(|_| MemoryError::ErrorCalculatingMemoryUnits)
             }
         }
     }
 
     /// Returns if the builtin is included in the program builtins
     fn included(&self) -> bool {
-        match *self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.included,
-            BuiltinRunner::EcOp(ref ec) => ec.included,
-            BuiltinRunner::Hash(ref hash) => hash.included,
-            BuiltinRunner::Output(ref output) => output.included,
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.included,
-            BuiltinRunner::RangeCheck96(ref range_check) => range_check.included,
-            BuiltinRunner::Keccak(ref keccak) => keccak.included,
-            BuiltinRunner::Signature(ref signature) => signature.included,
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.included,
-            BuiltinRunner::SegmentArena(ref segment_arena) => segment_arena.included,
-            BuiltinRunner::Mod(ref modulo) => modulo.included,
-        }
+        with_builtin!(self, runner => runner.included)
     }
 
-    ///Returns the builtin's base
+    /// Returns the segment index. The arena stack pointer starts after its header.
     pub fn base(&self) -> usize {
-        match *self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.base(),
-            BuiltinRunner::EcOp(ref ec) => ec.base(),
-            BuiltinRunner::Hash(ref hash) => hash.base(),
-            BuiltinRunner::Output(ref output) => output.base(),
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.base(),
-            BuiltinRunner::RangeCheck96(ref range_check) => range_check.base(),
-            BuiltinRunner::Keccak(ref keccak) => keccak.base(),
-            BuiltinRunner::Signature(ref signature) => signature.base(),
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.base(),
-            //Warning, returns only the segment index, base offset will be 3
-            BuiltinRunner::SegmentArena(ref segment_arena) => segment_arena.base(),
-            BuiltinRunner::Mod(ref modulo) => modulo.base(),
-        }
+        with_builtin!(self, runner => runner.base())
     }
 
     pub fn ratio(&self) -> Option<u32> {
@@ -323,8 +353,8 @@ impl BuiltinRunner {
         memory: &Memory,
     ) -> Result<Vec<(usize, MemoryCell)>, VirtualMachineError> {
         let mut missing = Vec::new();
-        let stride = self.cells_per_instance() as usize;
-        let inputs = self.n_input_cells() as usize;
+        let (stride, inputs) = self.instance_cell_counts();
+        let (stride, inputs) = (stride as usize, inputs as usize);
         if inputs == stride {
             return Ok(missing);
         }
@@ -379,44 +409,14 @@ impl BuiltinRunner {
     }
 
     pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
-        match self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.get_used_cells(segments),
-            BuiltinRunner::EcOp(ref ec) => ec.get_used_cells(segments),
-            BuiltinRunner::Hash(ref hash) => hash.get_used_cells(segments),
-            BuiltinRunner::Output(ref output) => output.get_used_cells(segments),
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.get_used_cells(segments),
-            BuiltinRunner::RangeCheck96(ref range_check) => range_check.get_used_cells(segments),
-            BuiltinRunner::Keccak(ref keccak) => keccak.get_used_cells(segments),
-            BuiltinRunner::Signature(ref signature) => signature.get_used_cells(segments),
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.get_used_cells(segments),
-            BuiltinRunner::SegmentArena(ref segment_arena) => {
-                segment_arena.get_used_cells(segments)
-            }
-            BuiltinRunner::Mod(ref modulo) => modulo.get_used_cells(segments),
-        }
+        with_builtin!(self, runner => runner.get_used_cells(segments))
     }
 
     pub fn get_used_instances(
         &self,
         segments: &MemorySegmentManager,
     ) -> Result<usize, MemoryError> {
-        match self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.get_used_instances(segments),
-            BuiltinRunner::EcOp(ref ec) => ec.get_used_instances(segments),
-            BuiltinRunner::Hash(ref hash) => hash.get_used_instances(segments),
-            BuiltinRunner::Output(ref output) => output.get_used_instances(segments),
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.get_used_instances(segments),
-            BuiltinRunner::RangeCheck96(ref range_check) => {
-                range_check.get_used_instances(segments)
-            }
-            BuiltinRunner::Keccak(ref keccak) => keccak.get_used_instances(segments),
-            BuiltinRunner::Signature(ref signature) => signature.get_used_instances(segments),
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.get_used_instances(segments),
-            BuiltinRunner::SegmentArena(ref segment_arena) => {
-                segment_arena.get_used_instances(segments)
-            }
-            BuiltinRunner::Mod(modulo) => modulo.get_used_instances(segments),
-        }
+        with_builtin!(self, runner => runner.get_used_instances(segments))
     }
 
     pub fn get_range_check_usage(&self, memory: &Memory) -> Option<(usize, usize)> {
@@ -434,17 +434,13 @@ impl BuiltinRunner {
         &self,
         vm: &VirtualMachine,
     ) -> Result<usize, MemoryError> {
-        match self {
-            BuiltinRunner::RangeCheck(range_check) => {
-                let (used_cells, _) = self.get_used_cells_and_allocated_size(vm)?;
-                Ok(used_cells * range_check.n_parts() as usize)
-            }
-            BuiltinRunner::RangeCheck96(range_check) => {
-                let (used_cells, _) = self.get_used_cells_and_allocated_size(vm)?;
-                Ok(used_cells * range_check.n_parts() as usize)
-            }
-            _ => Ok(0),
-        }
+        let parts = match self {
+            Self::RangeCheck(runner) => runner.n_parts(),
+            Self::RangeCheck96(runner) => runner.n_parts(),
+            _ => return Ok(0),
+        };
+        let (used_cells, _) = self.get_used_cells_and_allocated_size(vm)?;
+        Ok(used_cells * parts as usize)
     }
 
     pub fn get_used_diluted_check_units(&self, diluted_spacing: u32, diluted_n_bits: u32) -> usize {
@@ -460,32 +456,24 @@ impl BuiltinRunner {
     }
 
     pub fn cells_per_instance(&self) -> u32 {
-        match self {
-            BuiltinRunner::Bitwise(_) => CELLS_PER_BITWISE,
-            BuiltinRunner::EcOp(_) => CELLS_PER_EC_OP,
-            BuiltinRunner::Hash(_) => CELLS_PER_HASH,
-            BuiltinRunner::RangeCheck(_) | BuiltinRunner::RangeCheck96(_) => CELLS_PER_RANGE_CHECK,
-            BuiltinRunner::Output(_) => 0,
-            BuiltinRunner::Keccak(_) => CELLS_PER_KECCAK,
-            BuiltinRunner::Signature(_) => CELLS_PER_SIGNATURE,
-            BuiltinRunner::Poseidon(_) => CELLS_PER_POSEIDON,
-            BuiltinRunner::SegmentArena(_) => ARENA_BUILTIN_SIZE,
-            BuiltinRunner::Mod(_) => CELLS_PER_MOD,
-        }
+        self.instance_cell_counts().0
     }
 
-    fn n_input_cells(&self) -> u32 {
+    /// Total cells and input cells, in memory order. Inputs occupy the prefix of each instance.
+    fn instance_cell_counts(&self) -> (u32, u32) {
         match self {
-            BuiltinRunner::Bitwise(_) => INPUT_CELLS_PER_BITWISE,
-            BuiltinRunner::EcOp(_) => INPUT_CELLS_PER_EC_OP,
-            BuiltinRunner::Hash(_) => INPUT_CELLS_PER_HASH,
-            BuiltinRunner::RangeCheck(_) | BuiltinRunner::RangeCheck96(_) => CELLS_PER_RANGE_CHECK,
-            BuiltinRunner::Output(_) => 0,
-            BuiltinRunner::Keccak(_) => INPUT_CELLS_PER_KECCAK,
-            BuiltinRunner::Signature(_) => CELLS_PER_SIGNATURE,
-            BuiltinRunner::Poseidon(_) => INPUT_CELLS_PER_POSEIDON,
-            BuiltinRunner::SegmentArena(_) => ARENA_BUILTIN_SIZE,
-            BuiltinRunner::Mod(_) => CELLS_PER_MOD,
+            Self::Bitwise(_) => (CELLS_PER_BITWISE, INPUT_CELLS_PER_BITWISE),
+            Self::EcOp(_) => (CELLS_PER_EC_OP, INPUT_CELLS_PER_EC_OP),
+            Self::Hash(_) => (CELLS_PER_HASH, INPUT_CELLS_PER_HASH),
+            Self::RangeCheck(_) | Self::RangeCheck96(_) => {
+                (CELLS_PER_RANGE_CHECK, CELLS_PER_RANGE_CHECK)
+            }
+            Self::Output(_) => (0, 0),
+            Self::Keccak(_) => (CELLS_PER_KECCAK, INPUT_CELLS_PER_KECCAK),
+            Self::Signature(_) => (CELLS_PER_SIGNATURE, CELLS_PER_SIGNATURE),
+            Self::Poseidon(_) => (CELLS_PER_POSEIDON, INPUT_CELLS_PER_POSEIDON),
+            Self::SegmentArena(_) => (ARENA_BUILTIN_SIZE, ARENA_BUILTIN_SIZE),
+            Self::Mod(_) => (CELLS_PER_MOD, CELLS_PER_MOD),
         }
     }
 
@@ -519,8 +507,8 @@ impl BuiltinRunner {
         if let BuiltinRunner::Mod(modulo) = self {
             modulo.run_additional_security_checks(vm)?;
         }
-        let cells_per_instance = self.cells_per_instance() as usize;
-        let n_input_cells = self.n_input_cells() as usize;
+        let (stride, inputs) = self.instance_cell_counts();
+        let (cells_per_instance, n_input_cells) = (stride as usize, inputs as usize);
         let builtin_segment_index = self.base();
         // If the builtin's segment is empty, there are no security checks to run
         let builtin_segment = match vm.segments.memory.data.get(builtin_segment_index) {
@@ -589,42 +577,30 @@ impl BuiltinRunner {
         &self,
         vm: &VirtualMachine,
     ) -> Result<(usize, usize), MemoryError> {
-        match self {
-            BuiltinRunner::Output(_) | BuiltinRunner::SegmentArena(_) => {
-                let used = self.get_used_cells(&vm.segments)?;
-                Ok((used, used))
-            }
-            _ => {
-                let used_cells = self.get_used_cells(&vm.segments)?;
-                if vm.disable_trace_padding {
-                    // If trace padding is disabled, we pad the used cells to still ensure that the
-                    // number of instances is a power of 2, and at least
-                    // MIN_N_INSTANCES_IN_BUILTIN_SEGMENT.
-                    let num_instances = self.get_used_instances(&vm.segments)?;
-                    let padded_used_cells = if num_instances > 0 {
-                        let padded_num_instances = core::cmp::max(
-                            MIN_N_INSTANCES_IN_BUILTIN_SEGMENT,
-                            num_instances.next_power_of_two(),
-                        );
-                        padded_num_instances * self.cells_per_instance() as usize
-                    } else {
-                        0
-                    };
-                    Ok((used_cells, padded_used_cells))
-                } else {
-                    let size = self.get_allocated_memory_units(vm)?;
-                    if used_cells > size {
-                        return Err(InsufficientAllocatedCellsError::BuiltinCells(Box::new((
-                            self.name(),
-                            used_cells,
-                            size,
-                        )))
-                        .into());
-                    }
-                    Ok((used_cells, size))
-                }
-            }
+        let used = self.get_used_cells(&vm.segments)?;
+        if matches!(self, Self::Output(_) | Self::SegmentArena(_)) {
+            return Ok((used, used));
         }
+        if vm.disable_trace_padding {
+            if used == 0 {
+                return Ok((0, 0));
+            }
+            // Even without trace padding, allocate a power of two instances for the AIR.
+            let stride = self.cells_per_instance() as usize;
+            let instances = used.div_ceil(stride).next_power_of_two();
+            let padded = instances.max(MIN_N_INSTANCES_IN_BUILTIN_SEGMENT) * stride;
+            return Ok((used, padded));
+        }
+        let allocated = self.get_allocated_memory_units(vm)?;
+        if used > allocated {
+            return Err(InsufficientAllocatedCellsError::BuiltinCells(Box::new((
+                self.name(),
+                used,
+                allocated,
+            )))
+            .into());
+        }
+        Ok((used, allocated))
     }
 
     /// Returns data stored internally by builtins needed to re-execute from a cairo pie
@@ -668,39 +644,11 @@ impl BuiltinRunner {
     }
 
     pub(crate) fn set_stop_ptr(&mut self, stop_ptr: usize) {
-        match self {
-            BuiltinRunner::Bitwise(ref mut bitwise) => bitwise.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::EcOp(ref mut ec) => ec.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::Hash(ref mut hash) => hash.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::Output(ref mut output) => output.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::RangeCheck(ref mut range_check) => range_check.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::RangeCheck96(ref mut range_check) => {
-                range_check.stop_ptr = Some(stop_ptr)
-            }
-            BuiltinRunner::Keccak(ref mut keccak) => keccak.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::Signature(ref mut signature) => signature.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::Poseidon(ref mut poseidon) => poseidon.stop_ptr = Some(stop_ptr),
-            BuiltinRunner::SegmentArena(ref mut segment_arena) => {
-                segment_arena.stop_ptr = Some(stop_ptr)
-            }
-            BuiltinRunner::Mod(modulo) => modulo.stop_ptr = Some(stop_ptr),
-        }
+        with_builtin!(self, runner => runner.stop_ptr = Some(stop_ptr))
     }
 
     pub(crate) fn stop_ptr(&self) -> Option<usize> {
-        match self {
-            BuiltinRunner::Bitwise(ref bitwise) => bitwise.stop_ptr,
-            BuiltinRunner::EcOp(ref ec) => ec.stop_ptr,
-            BuiltinRunner::Hash(ref hash) => hash.stop_ptr,
-            BuiltinRunner::Output(ref output) => output.stop_ptr,
-            BuiltinRunner::RangeCheck(ref range_check) => range_check.stop_ptr,
-            BuiltinRunner::RangeCheck96(ref range_check) => range_check.stop_ptr,
-            BuiltinRunner::Keccak(ref keccak) => keccak.stop_ptr,
-            BuiltinRunner::Signature(ref signature) => signature.stop_ptr,
-            BuiltinRunner::Poseidon(ref poseidon) => poseidon.stop_ptr,
-            BuiltinRunner::SegmentArena(ref segment_arena) => segment_arena.stop_ptr,
-            BuiltinRunner::Mod(ref modulo) => modulo.stop_ptr,
-        }
+        with_builtin!(self, runner => runner.stop_ptr)
     }
 }
 
@@ -840,38 +788,74 @@ mod tests {
     }
 
     #[test]
+    fn final_stack_checks_segment_before_usage_and_preserves_a_previous_stop() {
+        let segments = segments![((1, 0), (2, 0)), ((1, 1), (0, 0))];
+        let mut builtin: BuiltinRunner = HashBuiltinRunner::new(Some(8), true).into();
+        builtin.set_stop_ptr(9);
+        assert_eq!(
+            builtin.final_stack(&segments, relocatable!(1, 1)),
+            Err(RunnerError::InvalidStopPointerIndex(Box::new((
+                BuiltinName::pedersen,
+                relocatable!(2, 0),
+                0,
+            ))))
+        );
+        assert_eq!(
+            builtin.final_stack(&segments, relocatable!(1, 2)),
+            Err(RunnerError::Memory(MemoryError::MissingSegmentUsedSizes))
+        );
+        assert_eq!(builtin.stop_ptr(), Some(9));
+    }
+
+    #[test]
+    fn disabled_trace_padding_rounds_partial_instances_before_padding() {
+        let builtin: BuiltinRunner = BitwiseBuiltinRunner::new(Some(8), true).into();
+        let stride = CELLS_PER_BITWISE as usize;
+        let mut vm = vm!();
+        vm.disable_trace_padding = true;
+        for (used, instances) in [(0, 0), (1, 16), (16 * stride, 16), (16 * stride + 1, 32)] {
+            vm.segments.segment_used_sizes = Some(vec![used]);
+            assert_eq!(
+                builtin.get_used_cells_and_allocated_size(&vm),
+                Ok((used, instances * stride)),
+                "used cells {used}"
+            );
+        }
+    }
+
+    #[test]
     fn get_n_input_cells_bitwise() {
         let bitwise = BitwiseBuiltinRunner::new(Some(10), true);
         let builtin: BuiltinRunner = bitwise.clone().into();
-        assert_eq!(INPUT_CELLS_PER_BITWISE, builtin.n_input_cells())
+        assert_eq!(INPUT_CELLS_PER_BITWISE, builtin.instance_cell_counts().1)
     }
 
     #[test]
     fn get_n_input_cells_hash() {
         let hash = HashBuiltinRunner::new(Some(10), true);
         let builtin: BuiltinRunner = hash.clone().into();
-        assert_eq!(INPUT_CELLS_PER_HASH, builtin.n_input_cells())
+        assert_eq!(INPUT_CELLS_PER_HASH, builtin.instance_cell_counts().1)
     }
 
     #[test]
     fn get_n_input_cells_ec_op() {
         let ec_op = EcOpBuiltinRunner::new(Some(256), true);
         let builtin: BuiltinRunner = ec_op.clone().into();
-        assert_eq!(INPUT_CELLS_PER_EC_OP, builtin.n_input_cells())
+        assert_eq!(INPUT_CELLS_PER_EC_OP, builtin.instance_cell_counts().1)
     }
 
     #[test]
     fn get_n_input_cells_ecdsa() {
         let signature = SignatureBuiltinRunner::new(Some(10), true);
         let builtin: BuiltinRunner = signature.clone().into();
-        assert_eq!(CELLS_PER_SIGNATURE, builtin.n_input_cells())
+        assert_eq!(CELLS_PER_SIGNATURE, builtin.instance_cell_counts().1)
     }
 
     #[test]
     fn get_n_input_cells_output() {
         let output = OutputBuiltinRunner::new(true);
         let builtin: BuiltinRunner = output.into();
-        assert_eq!(0, builtin.n_input_cells())
+        assert_eq!(0, builtin.instance_cell_counts().1)
     }
 
     #[test]
@@ -1095,7 +1079,7 @@ mod tests {
                 // make sure that the discrepancy is up to the number of output cells.
                 // This is the same for both cases, so we only check one (true).
                 let n_output_cells = builtin_runner_true.cells_per_instance() as usize
-                    - builtin_runner_true.n_input_cells() as usize;
+                    - builtin_runner_true.instance_cell_counts().1 as usize;
                 assert!(
                     used_cells_true + n_output_cells
                         >= (builtin_runner_true.cells_per_instance() as usize)

@@ -333,6 +333,57 @@ fn region_execution_matches_every_budget_prefix_and_callback() {
 }
 
 #[test]
+fn stock_and_callback_budgets_resume_at_the_same_dictionary_instruction() {
+    use crate::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::{
+        BuiltinHintProcessor, HintFunc,
+    };
+    use std::rc::Rc;
+
+    let program = Program::from_bytes(
+        include_bytes!("../../../../../cairo_programs/dict_squash.json"),
+        Some("main"),
+    )
+    .unwrap();
+    for trace_enabled in [false, true] {
+        let config = Cairo0RunConfig {
+            layout: crate::types::layout_name::LayoutName::all_cairo,
+            trace_enabled,
+            ..Default::default()
+        }
+        .run_config()
+        .unwrap();
+        let mut fast = CairoRunner::new(&program, &config);
+        let mut reference = CairoRunner::new(&program, &config);
+        let end = fast.initialize(false).unwrap();
+        assert_eq!(end, reference.initialize(false).unwrap());
+        for budget in [0, 1, 2, 7, 11, 32, 63, 24, 9, 1, 511, 4096] {
+            let make = || BuiltinHintProcessor::new(HashMap::new(), RunResources::new(budget));
+            let (mut counter, mut callbacks) = (make(), make());
+            callbacks.add_hint(
+                "unused override".into(),
+                Rc::new(HintFunc(Box::new(|_, _, _, _, _| unreachable!()))),
+            );
+            assert!(callbacks.block_step_budget().is_none());
+            let start = fast.vm.current_step;
+            let actual = fast.run_until_pc(end, &mut counter);
+            let expected = reference.run_until_pc(end, &mut callbacks);
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{expected:?}"),
+                "budget {budget}"
+            );
+            assert_eq!(counter.get_n_steps(), callbacks.get_n_steps());
+            assert_eq!(
+                counter.get_n_steps(),
+                Some(budget - (fast.vm.current_step - start))
+            );
+            assert_same_state(&fast.vm, &reference.vm);
+        }
+        assert_eq!(fast.vm.get_pc(), end);
+    }
+}
+
+#[test]
 fn region_boundaries_preserve_targets_hint_extensions_and_failure_effects() {
     // Jump from PC 2 to PC 0, where a dynamic hint installed at PC 2 can observe every step.
     for install in [false, true] {

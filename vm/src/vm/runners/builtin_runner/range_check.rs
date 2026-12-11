@@ -61,21 +61,7 @@ impl<const N_PARTS: u64> RangeCheckBuiltinRunner<N_PARTS> {
         }
     }
 
-    pub fn initialize_segments(&mut self, segments: &mut MemorySegmentManager) {
-        self.base = segments.add().segment_index as usize // segments.add() always returns a positive index
-    }
-
-    pub fn initial_stack(&self) -> Vec<MaybeRelocatable> {
-        if self.included {
-            vec![MaybeRelocatable::from((self.base as isize, 0))]
-        } else {
-            vec![]
-        }
-    }
-
-    pub fn base(&self) -> usize {
-        self.base
-    }
+    standard_segment!(super::CELLS_PER_RANGE_CHECK);
 
     pub fn ratio(&self) -> Option<u32> {
         self.ratio.map(|ratio| ratio.numerator)
@@ -126,12 +112,6 @@ impl<const N_PARTS: u64> RangeCheckBuiltinRunner<N_PARTS> {
         }
     }
 
-    pub fn get_used_cells(&self, segments: &MemorySegmentManager) -> Result<usize, MemoryError> {
-        segments
-            .get_segment_used_size(self.base)
-            .ok_or(MemoryError::MissingSegmentUsedSizes)
-    }
-
     pub fn get_range_check_usage(&self, memory: &Memory) -> Option<(usize, usize)> {
         let range_check_segment = memory.data.get(self.base)?;
         let mut rc_bounds =
@@ -156,13 +136,6 @@ impl<const N_PARTS: u64> RangeCheckBuiltinRunner<N_PARTS> {
                 });
         }
         Some(rc_bounds)
-    }
-
-    pub fn get_used_instances(
-        &self,
-        segments: &MemorySegmentManager,
-    ) -> Result<usize, MemoryError> {
-        self.get_used_cells(segments)
     }
 
     pub fn air_private_input(&self, memory: &Memory) -> Vec<PrivateInput> {

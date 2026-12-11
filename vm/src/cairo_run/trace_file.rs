@@ -6,7 +6,7 @@ use crate::{
         runners::cairo_runner::CairoRunner,
         trace::{
             trace_entry::{RelocatedTraceEntry, TraceEntry, TraceSummary},
-            TracePrefix, TraceRows,
+            TracePrefix,
         },
     },
 };
@@ -19,7 +19,6 @@ pub struct TraceFile {
     prefix: TracePrefix,
     repeated: Option<(RelocatedTraceEntry, usize)>,
     relocation_table: Vec<usize>,
-    execution_base: usize,
 }
 
 impl TraceFile {
@@ -43,7 +42,7 @@ impl TraceFile {
         // Every compact row has PC in segment zero and three u32 offsets. A
         // bound on the two segment bases proves relocation for the whole prefix.
         let safe_base = usize::MAX - u32::MAX as usize;
-        if !matches!(prefix, TraceRows::Program(_))
+        if !matches!(prefix, TracePrefix::Program(_))
             || table[0] > safe_base
             || execution_base > safe_base
         {
@@ -57,12 +56,12 @@ impl TraceFile {
             })
             .transpose()?;
 
-        let (prefix, _) = runner
+        let prefix = runner
             .vm
             .trace
             .take()
             .expect("trace checked above")
-            .into_parts();
+            .into_prefix();
         if runner.vm.relocation_table.is_none() {
             runner.vm.relocation_table = Some(table.clone());
         }
@@ -70,12 +69,11 @@ impl TraceFile {
             prefix,
             repeated,
             relocation_table: table,
-            execution_base,
         })
     }
 
     fn relocate(&self, entry: &TraceEntry) -> RelocatedTraceEntry {
-        RelocatedTraceEntry::relocate(entry, &self.relocation_table, self.execution_base)
+        RelocatedTraceEntry::relocate(entry, &self.relocation_table, self.relocation_table[1])
             .expect("all trace rows were validated with this relocation table")
     }
 
@@ -92,65 +90,19 @@ impl TraceFile {
         repeated: Option<&(RelocatedTraceEntry, usize)>,
         dest: &mut BufWriter<W>,
     ) -> Result<(), EncodeTraceError> {
-        match &self.prefix {
-            TracePrefix::Full(rows) => {
-                write_trace_parts_buffered(rows, |row| self.relocate(row), repeated, dest)
-            }
-            TracePrefix::Program(trace) => {
-                let encode = |rows: &[_], tail, dest: &mut BufWriter<W>| {
-                    write_trace_parts_buffered(
-                        rows,
-                        |row: &crate::vm::trace::ProgramRow| self.relocate(&row.expand()),
-                        tail,
-                        dest,
-                    )
-                };
-                if let Some(rows) = trace.plain_rows() {
-                    return encode(rows, repeated, dest);
-                }
-                // Present complete batches to the existing writer so a failed flush
-                // still points at exactly the original logical row.
-                let mut batch =
-                    [crate::vm::trace::ProgramRow::default(); super::TRACE_BATCH_ENTRIES];
-                let mut rows = trace.iter();
-                let mut written = 0;
-                loop {
-                    let mut count = 0;
-                    for (dst, row) in batch.iter_mut().zip(rows.by_ref()) {
-                        *dst = row;
-                        count += 1;
-                    }
-                    let last = written + count == self.prefix.len();
-                    let tail = if last { repeated } else { None };
-                    encode(&batch[..count], tail, dest)
-                        .map_err(|EncodeTraceError(i, e)| EncodeTraceError(written + i, e))?;
-                    written += count;
-                    if last {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        let prefix = self.prefix.iter().map(|row| self.relocate(&row));
+        write_trace_parts_buffered(prefix, repeated, dest)
     }
 
     fn summary(&self) -> TraceSummary {
-        let repeated_row = || self.repeated.as_ref().map(|(row, _)| row.clone());
-        let first = self
-            .prefix
-            .rows()
-            .iter()
-            .next()
-            .map(|row| self.relocate(&row))
-            .or_else(repeated_row);
-        let last = repeated_row().or_else(|| {
+        let endpoints = || {
             self.prefix
-                .rows()
                 .iter()
-                .next_back()
                 .map(|row| self.relocate(&row))
-        });
+                .chain(self.repeated.iter().map(|(row, _)| row.clone()))
+        };
         TraceSummary {
-            endpoints: first.zip(last),
+            endpoints: endpoints().next().zip(endpoints().next_back()),
             len: self.prefix.len() + self.repeated.as_ref().map_or(0, |(_, count)| *count),
         }
     }

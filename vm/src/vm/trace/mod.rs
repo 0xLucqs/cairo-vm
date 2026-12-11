@@ -1,5 +1,5 @@
 mod trace_prefix;
-pub(crate) use trace_prefix::{ProgramRow, TracePrefix, TraceRows};
+pub(crate) use trace_prefix::TracePrefix;
 mod trace_storage;
 pub(crate) use trace_storage::TraceStorage;
 

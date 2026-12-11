@@ -69,7 +69,7 @@ struct Row {
     dst: StackSlot,
     left: StackSlot,
     right: Source,
-    limits: (i16, i16),
+    limits: (u16, u16),
 }
 
 pub(super) struct Tape {
@@ -150,6 +150,7 @@ impl Entry {
         tapes: &mut [Tape],
         vm: &mut VirtualMachine,
         stack_builtin: bool,
+        max_steps: usize,
     ) -> bool {
         if stack_builtin || vm.segments.memory.has_validation_rule(STACK) {
             return false;
@@ -177,7 +178,7 @@ impl Entry {
         };
         let count = room
             .min(tape.rows.len() - start)
-            .min(usize::MAX - vm.current_step);
+            .min((usize::MAX - vm.current_step).min(max_steps));
         if count == 0 {
             return false;
         }
@@ -207,11 +208,10 @@ impl Entry {
             for word in &mut memory.data[0][tape.rows[first].pc..next_pc] {
                 word.mark_accessed();
             }
-            const BIAS: isize = 1 << 15;
             let (mut lo, mut hi) = vm.rc_limits.unwrap_or((isize::MAX, isize::MIN));
             for row in &tape.rows[first..end] {
-                lo = lo.min(isize::from(row.limits.0) + BIAS);
-                hi = hi.max(isize::from(row.limits.1) + BIAS);
+                lo = lo.min(row.limits.0 as isize);
+                hi = hi.max(row.limits.1 as isize);
             }
             vm.rc_limits = Some((lo, hi));
             if start <= tape.recorded {
@@ -337,10 +337,10 @@ impl Row {
                 offset: i.off1,
             },
             right,
-            limits: (
-                i.off0.min(i.off1).min(i.off2),
-                i.off0.max(i.off1).max(i.off2),
-            ),
+            limits: {
+                let (lo, hi) = i.offset_range();
+                (lo as u16, hi as u16)
+            },
         })
     }
 
@@ -525,12 +525,34 @@ mod tests {
             let end = fast.segments.memory.data[0].len();
             let mut tapes = Vec::new();
             let entry = Entry::find(&mut tapes, &fast, 0, (0, end).into(), &hints).unwrap();
-            assert!(entry.run(&mut tapes, &mut fast, false));
+            assert!(entry.run(&mut tapes, &mut fast, false, usize::MAX));
             assert_eq!(fast.current_step, cap, "trace capacity {cap}");
             for _ in 0..cap {
                 step(&mut reference).unwrap();
             }
             assert_same_state(&fast, &reference);
+        }
+    }
+
+    #[test]
+    fn tape_budget_matches_scalar_at_row_boundaries() {
+        let hints = RunHints::new(Vec::new(), &[]);
+        for trace in [false, true] {
+            for budget in [0, 1, 3, 4, 29, 30] {
+                let mut fast = fixture(trace, 64);
+                let mut reference = fixture(trace, 64);
+                let end = fast.segments.memory.data[0].len();
+                let mut tapes = Vec::new();
+                let entry = Entry::find(&mut tapes, &fast, 0, (0, end).into(), &hints).unwrap();
+                let result = entry.run(&mut tapes, &mut fast, false, budget);
+                for _ in 0..budget {
+                    step(&mut reference).unwrap();
+                }
+                assert_eq!(fast.current_step, reference.current_step);
+                assert_eq!(fast.current_step, budget.min(bitwise_program().len()));
+                assert_same_state(&fast, &reference);
+                assert_eq!(result, budget != 0);
+            }
         }
     }
 

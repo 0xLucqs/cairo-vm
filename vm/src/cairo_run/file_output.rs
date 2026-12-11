@@ -1,11 +1,21 @@
-use super::{write_encoded_memory, BinaryWrite, EncodeTraceError, TraceFile};
+use super::{
+    write_encoded_memory, write_encoded_trace_buffered, write_memory_entry, BinaryWrite,
+    EncodeTraceError, TraceFile,
+};
 use crate::{
+    air_private_input::AirPrivateInputSerializable,
     types::relocatable::{relocate_address, relocate_value},
     vm::{
         errors::{trace_errors::TraceError, vm_errors::VirtualMachineError},
         runners::cairo_runner::CairoRunner,
         vm_memory::memory::MemoryCell,
     },
+};
+
+use std::{
+    fs::File,
+    io::{self, BufWriter, Write},
+    path::Path,
 };
 
 mod memory_blocks;
@@ -124,6 +134,61 @@ impl CairoRunOutput {
         self.runner.vm.write_output(writer)
     }
 
+    /// Builds private input with the paths used by the proof files. Before a
+    /// file exists, retain its supplied path just as the Cairo CLIs do.
+    pub fn get_air_private_input(
+        &self,
+        trace: &Path,
+        memory: &Path,
+    ) -> AirPrivateInputSerializable {
+        let path = |p: &Path| {
+            p.canonicalize()
+                .unwrap_or_else(|_| p.to_owned())
+                .to_string_lossy()
+                .into_owned()
+        };
+        self.runner
+            .get_air_private_input()
+            .to_serializable(path(trace), path(memory))
+    }
+
+    /// Writes and flushes each requested proof file in order. Callers retain
+    /// their distinct errors for missing trace data, encoding and file I/O.
+    pub fn write_binary_files<E>(
+        &self,
+        trace: Option<&Path>,
+        memory: Option<&Path>,
+    ) -> Result<(), E>
+    where
+        E: From<TraceError> + From<EncodeTraceError> + From<io::Error>,
+    {
+        const TRACE_BUFFER: usize = 3 * 1024 * 1024;
+        const MEMORY_BUFFER: usize = 5 * 1024 * 1024;
+        if let Some(path) = trace {
+            let writer =
+                || Ok::<_, io::Error>(BufWriter::with_capacity(TRACE_BUFFER, File::create(path)?));
+            let mut dest = if let Some(trace) = self.trace_file() {
+                trace.write_to(writer()?)?
+            } else {
+                let rows = self
+                    .runner
+                    .relocated_trace
+                    .as_deref()
+                    .ok_or(TraceError::TraceNotRelocated)?;
+                let mut dest = writer()?;
+                write_encoded_trace_buffered(rows, &mut dest)?;
+                dest
+            };
+            dest.flush()?;
+        }
+        if let Some(path) = memory {
+            let mut dest = BufWriter::with_capacity(MEMORY_BUFFER, File::create(path)?);
+            self.write_memory_buffered(&mut dest)?;
+            dest.flush()?;
+        }
+        Ok(())
+    }
+
     /// Serialize populated addresses in order. A relocated pointer is already a
     /// canonical nonnegative integer, so its little-endian bytes need no field conversion.
     pub fn write_memory(&self, dest: &mut impl BinaryWrite) -> Result<(), EncodeTraceError> {
@@ -134,22 +199,32 @@ impl CairoRunOutput {
             .runner
             .vm
             .relocation_table
-            .as_ref()
+            .as_deref()
             .expect("prepared memory");
-        for (segment, &base) in self.runner.vm.segments.memory.data.iter().zip(bases) {
-            for (offset, cell) in segment.iter().enumerate() {
-                if cell.is_none() {
-                    continue;
-                }
-                let address = base + offset;
-                dest.write_all(&(address as u64).to_le_bytes())
-                    .map_err(|e| EncodeTraceError(address, e))?;
-                let value = memory_value_bytes(cell, bases);
-                dest.write_all(&value)
-                    .map_err(|e| EncodeTraceError(address, e))?;
-            }
-        }
-        Ok(())
+        self.memory_cells(bases).try_for_each(|(address, cell)| {
+            write_memory_entry(address, || memory_value_bytes(cell, bases), dest)
+                .map_err(|e| EncodeTraceError(address, e))
+        })
+    }
+
+    fn memory_cells<'a>(
+        &'a self,
+        bases: &'a [usize],
+    ) -> impl Iterator<Item = (usize, &'a MemoryCell)> {
+        self.runner
+            .vm
+            .segments
+            .memory
+            .data
+            .iter()
+            .zip(bases)
+            .flat_map(|(segment, &base)| {
+                segment
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cell)| cell.is_some())
+                    .map(move |(offset, cell)| (base + offset, cell))
+            })
     }
 }
 
@@ -234,6 +309,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn file_exports_preserve_creation_order_and_private_paths() {
+        use crate::vm::trace::trace_entry::RelocatedTraceEntry;
+        use std::{error::Error, fs};
+
+        let dir = std::env::temp_dir().join(format!("cairo-vm-proof-files-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let trace_path = dir.join("trace.bin");
+        let memory_path = dir.join("memory.bin");
+        let mut runner = fixture(false);
+        runner.relocate(true, false).unwrap();
+        let mut files = CairoRunOutput::new(runner, false, false).unwrap();
+
+        let error = files
+            .write_binary_files::<Box<dyn Error>>(Some(&trace_path), Some(&memory_path))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TraceError>(),
+            Some(&TraceError::TraceNotRelocated)
+        );
+        assert!(!trace_path.exists() && !memory_path.exists());
+        let missing = Path::new("missing-cairo-proof-files/trace.bin");
+        let private = serde_json::to_value(files.get_air_private_input(missing, missing)).unwrap();
+        assert_eq!(private["trace_path"], missing.to_str().unwrap());
+
+        let rows = vec![RelocatedTraceEntry {
+            ap: 1,
+            fp: 2,
+            pc: 3,
+        }];
+        let mut expected = Vec::new();
+        super::super::write_encoded_trace(&rows, &mut expected).unwrap();
+        files.runner.relocated_trace = Some(rows);
+        let error = files
+            .write_binary_files::<Box<dyn Error>>(Some(&trace_path), Some(&dir))
+            .unwrap_err();
+        assert!(error.is::<io::Error>());
+        assert_eq!(fs::read(&trace_path).unwrap(), expected);
+
+        files
+            .write_binary_files::<Box<dyn Error>>(None, Some(&memory_path))
+            .unwrap();
+        expected.clear();
+        files.write_memory(&mut expected).unwrap();
+        assert_eq!(fs::read(&memory_path).unwrap(), expected);
+        let private =
+            serde_json::to_value(files.get_air_private_input(&trace_path, &memory_path)).unwrap();
+        assert_eq!(
+            private["trace_path"],
+            trace_path.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            private["memory_path"],
+            memory_path.canonicalize().unwrap().to_str().unwrap()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

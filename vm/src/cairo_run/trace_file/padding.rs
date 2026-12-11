@@ -2,7 +2,9 @@ use super::{EncodeTraceError, TraceFile};
 use crate::cairo_run::WriteError;
 use std::io::{BufWriter, ErrorKind, Write};
 
-const ROW_BYTES: usize = 3 * size_of::<u64>();
+use crate::cairo_run::{trace_record, TraceRecord, BATCH_RECORDS};
+
+const ROW_BYTES: usize = size_of::<TraceRecord>();
 
 impl TraceFile {
     /// Stream a trace, reusing one encoded block for a long suffix of identical
@@ -15,7 +17,7 @@ impl TraceFile {
         let cap = dest.capacity();
         let rows_per_block = cap / ROW_BYTES;
         let Some((row, count)) = self.repeated.as_ref().filter(|(_, count)| {
-            rows_per_block >= super::super::TRACE_BATCH_ENTRIES
+            rows_per_block >= BATCH_RECORDS
                 && cap % ROW_BYTES == 0
                 && dest.buffer().len() % ROW_BYTES == 0
                 && count / rows_per_block >= 4
@@ -28,7 +30,7 @@ impl TraceFile {
             self.write_buffered(&mut dest)?;
             return Ok(dest);
         }
-        let record = [row.ap, row.fp, row.pc].map(|v| (v as u64).to_le_bytes());
+        let record = trace_record(row);
         tile.resize(rows_per_block, record);
         let bytes = tile.as_flattened().as_flattened();
 
@@ -123,7 +125,6 @@ mod tests {
                         count,
                     )),
                     relocation_table: vec![1, 21],
-                    execution_base: 21,
                 };
                 for prefill in [0, 1, ROW_BYTES, capacity] {
                     for script in &actions {

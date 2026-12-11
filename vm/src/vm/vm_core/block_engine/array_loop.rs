@@ -97,13 +97,8 @@ impl ArrayLoop {
                 words: i.size(),
                 ap: builder.outputs,
             });
-            const OFFSET_BIAS: isize = 1 << 15;
-            limits.0 = limits
-                .0
-                .min(isize::from(i.off0.min(i.off1).min(i.off2)) + OFFSET_BIAS);
-            limits.1 = limits
-                .1
-                .max(isize::from(i.off0.max(i.off1).max(i.off2)) + OFFSET_BIAS);
+            let (lo, hi) = i.offset_range();
+            limits = (limits.0.min(lo), limits.1.max(hi));
             match i.kind {
                 ExecutionKind::AppendCopy
                 | ExecutionKind::AppendAdd
@@ -204,7 +199,12 @@ impl ArrayLoop {
         })
     }
 
-    pub(super) fn run(&self, vm: &mut VirtualMachine, stack_builtin: bool) -> Option<()> {
+    pub(super) fn run(
+        &self,
+        vm: &mut VirtualMachine,
+        stack_builtin: bool,
+        max_steps: usize,
+    ) -> Option<()> {
         let ap = vm.run_context.ap;
         let width = self.columns.len() + 2;
         let nrows = self.rows.len();
@@ -219,7 +219,7 @@ impl ArrayLoop {
         }
         let mut room = MAX_BATCH
             .min((stack.capacity() - ap) / width)
-            .min((usize::MAX - vm.current_step) / nrows);
+            .min((usize::MAX - vm.current_step).min(max_steps) / nrows);
         if let Some(trace) = &vm.trace {
             if self.rows.iter().any(|r| r.pc > u32::MAX as usize) {
                 return None;
@@ -381,8 +381,7 @@ impl ArrayLoop {
                 width as u32,
             );
         }
-        let (lo, hi) = vm.rc_limits.unwrap_or(self.limits);
-        vm.rc_limits = Some((lo.min(self.limits.0), hi.max(self.limits.1)));
+        vm.record_offset_range(self.limits);
         vm.current_step += trips * nrows;
         vm.run_context.ap += trips * width;
         vm.run_context.fp = vm.run_context.ap;
@@ -648,7 +647,7 @@ mod tests {
                 let make = || fill_vm(start, bound, increment, base, scale, trace);
                 let (mut fast, mut reference) = (make(), make());
                 let p = ArrayLoop::infer(&fast, (0, EXIT).into(), &hints, 0, CALL).unwrap();
-                p.run(&mut fast, false).unwrap();
+                p.run(&mut fast, false, usize::MAX).unwrap();
                 let trips = usize::try_from((bound - start) / increment)
                     .unwrap()
                     .min(MAX_BATCH);
@@ -664,6 +663,38 @@ mod tests {
                     generic_step(&mut reference).unwrap();
                 }
                 assert_same_state(&fast, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn affine_array_budget_matches_scalar_at_batch_boundaries() {
+        let hints = RunHints::new(Vec::new(), &[]);
+        for trace in [false, true] {
+            for budget in [
+                0,
+                1,
+                BODY_ROWS - 1,
+                BODY_ROWS,
+                BODY_ROWS + 1,
+                2 * BODY_ROWS - 1,
+                2 * BODY_ROWS,
+                2 * BODY_ROWS + 1,
+            ] {
+                let make = || fill_vm(0, 40, 1, 7, 3, trace);
+                let (mut fast, mut reference) = (make(), make());
+                let stop = (0, EXIT).into();
+                let mut remaining = budget;
+                let result = BlockEngine::default()
+                    .run_with_budget(&mut fast, stop, &hints, &mut remaining)
+                    .unwrap();
+                for _ in 0..budget {
+                    generic_step(&mut reference).unwrap();
+                }
+                assert_eq!(fast.current_step, reference.current_step);
+                assert_eq!(remaining, 0);
+                assert_same_state(&fast, &reference);
+                assert_eq!(result, budget != 0);
             }
         }
     }
@@ -853,7 +884,10 @@ mod tests {
             };
             let (mut fast, mut reference) = (make(), make());
             let p = ArrayLoop::infer(&fast, (0, EXIT).into(), &hints, 0, CALL).unwrap();
-            assert!(p.run(&mut fast, case == 9).is_none(), "case {case}");
+            assert!(
+                p.run(&mut fast, case == 9, usize::MAX).is_none(),
+                "case {case}"
+            );
             assert_same_state(&fast, &reference);
             if case == 1 {
                 let error = BlockEngine::default()

@@ -62,101 +62,57 @@ impl ExecutionScopes {
 
     ///Returns the value in the current execution scope that matches the name and is of the given generic type
     pub fn get<T: Any + Clone>(&self, name: &str) -> Result<T, HintError> {
-        let mut val: Option<T> = None;
-        if let Some(variable) = self.get_local_variables()?.get(name) {
-            if let Some(int) = variable.downcast_ref::<T>() {
-                val = Some(int.clone());
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_ref(name).cloned()
     }
 
     ///Returns a reference to the value in the current execution scope that matches the name and is of the given generic type
     pub fn get_ref<T: Any>(&self, name: &str) -> Result<&T, HintError> {
-        let mut val: Option<&T> = None;
-        if let Some(variable) = self.get_local_variables()?.get(name) {
-            if let Some(int) = variable.downcast_ref::<T>() {
-                val = Some(int);
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_local_variables()?
+            .get(name)
+            .and_then(|value| value.downcast_ref())
+            .ok_or_else(|| HintError::VariableNotInScopeError(name.into()))
     }
 
     ///Returns a mutable reference to the value in the current execution scope that matches the name and is of the given generic type
     pub fn get_mut_ref<T: Any>(&mut self, name: &str) -> Result<&mut T, HintError> {
-        let mut val: Option<&mut T> = None;
-        if let Some(variable) = self.get_local_variables_mut()?.get_mut(name) {
-            if let Some(int) = variable.downcast_mut::<T>() {
-                val = Some(int);
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_local_variables_mut()?
+            .get_mut(name)
+            .and_then(|value| value.downcast_mut())
+            .ok_or_else(|| HintError::VariableNotInScopeError(name.into()))
     }
 
     ///Returns the value in the current execution scope that matches the name
     pub fn get_any_boxed_ref(&self, name: &str) -> Result<&Box<dyn Any>, HintError> {
-        if let Some(variable) = self.get_local_variables()?.get(name) {
-            return Ok(variable);
-        }
-        Err(HintError::VariableNotInScopeError(
-            name.to_string().into_boxed_str(),
-        ))
+        self.get_local_variables()?
+            .get(name)
+            .ok_or_else(|| HintError::VariableNotInScopeError(name.into()))
     }
 
     ///Returns the value in the current execution scope that matches the name
     pub fn get_any_boxed_mut(&mut self, name: &str) -> Result<&mut Box<dyn Any>, HintError> {
-        if let Some(variable) = self.get_local_variables_mut()?.get_mut(name) {
-            return Ok(variable);
-        }
-        Err(HintError::VariableNotInScopeError(
-            name.to_string().into_boxed_str(),
-        ))
+        self.get_local_variables_mut()?
+            .get_mut(name)
+            .ok_or_else(|| HintError::VariableNotInScopeError(name.into()))
     }
 
     ///Returns the value in the current execution scope that matches the name and is of type List
     pub fn get_list<T: Any + Clone>(&self, name: &str) -> Result<Vec<T>, HintError> {
-        let mut val: Option<Vec<T>> = None;
-        if let Some(variable) = self.get_local_variables()?.get(name) {
-            if let Some(list) = variable.downcast_ref::<Vec<T>>() {
-                val = Some(list.clone());
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get(name)
     }
 
     ///Returns a reference to the value in the current execution scope that matches the name and is of type List
     pub fn get_list_ref<T: Any>(&self, name: &str) -> Result<&Vec<T>, HintError> {
-        let mut val: Option<&Vec<T>> = None;
-        if let Some(variable) = self.get_local_variables()?.get(name) {
-            if let Some(list) = variable.downcast_ref::<Vec<T>>() {
-                val = Some(list);
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_ref(name)
     }
 
     ///Returns a mutable reference to the value in the current execution scope that matches the name and is of type List
     pub fn get_mut_list_ref<T: Any>(&mut self, name: &str) -> Result<&mut Vec<T>, HintError> {
-        let mut val: Option<&mut Vec<T>> = None;
-        if let Some(variable) = self.get_local_variables_mut()?.get_mut(name) {
-            if let Some(list) = variable.downcast_mut::<Vec<T>>() {
-                val = Some(list);
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_mut_ref(name)
     }
 
     ///Returns the value in the dict manager
     pub fn get_dict_manager(&self) -> Result<Rc<RefCell<DictManager>>, HintError> {
-        let mut val: Option<Rc<RefCell<DictManager>>> = None;
-        if let Some(variable) = self.get_local_variables()?.get("dict_manager") {
-            if let Some(dict_manager) = variable.downcast_ref::<Rc<RefCell<DictManager>>>() {
-                val = Some(dict_manager.clone());
-            }
-        }
-        val.ok_or_else(|| {
-            HintError::VariableNotInScopeError("dict_manager".to_string().into_boxed_str())
-        })
+        self.get("dict_manager")
     }
 
     ///Returns a mutable reference to the value in the current execution scope that matches the name and is of the given type
@@ -164,13 +120,7 @@ impl ExecutionScopes {
         &mut self,
         name: &str,
     ) -> Result<&mut HashMap<K, V>, HintError> {
-        let mut val: Option<&mut HashMap<K, V>> = None;
-        if let Some(variable) = self.get_local_variables_mut()?.get_mut(name) {
-            if let Some(dict) = variable.downcast_mut::<HashMap<K, V>>() {
-                val = Some(dict);
-            }
-        }
-        val.ok_or_else(|| HintError::VariableNotInScopeError(name.to_string().into_boxed_str()))
+        self.get_mut_ref(name)
     }
 
     ///Inserts the boxed value into the current scope

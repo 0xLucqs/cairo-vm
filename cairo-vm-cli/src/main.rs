@@ -4,7 +4,7 @@ use cairo_vm::air_public_input::PublicInputError;
 use cairo_vm::cairo_run;
 #[cfg(test)]
 use cairo_vm::cairo_run::{write_encoded_memory, write_encoded_trace};
-use cairo_vm::cairo_run::{write_encoded_trace_buffered, CairoRunOutput, EncodeTraceError};
+use cairo_vm::cairo_run::{CairoRunOutput, EncodeTraceError};
 use cairo_vm::hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor;
 #[cfg(feature = "with_tracer")]
 use cairo_vm::serde::deserialize_program::DebugInfo;
@@ -23,7 +23,6 @@ use cairo_vm_tracer::error::trace_data_errors::TraceDataError;
 #[cfg(feature = "with_tracer")]
 use cairo_vm_tracer::tracer::run_tracer;
 use clap::{Parser, ValueHint};
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -199,29 +198,7 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
 
     let cairo_runner = output.runner();
-    if let Some(ref trace_path) = args.trace_file {
-        let relocated = cairo_runner.relocated_trace.as_deref();
-        if output.trace_file().is_none() && relocated.is_none() {
-            return Err(Error::Trace(TraceError::TraceNotRelocated));
-        }
-        let trace_file = std::fs::File::create(trace_path)?;
-        let mut trace_writer = io::BufWriter::with_capacity(3 * 1024 * 1024, trace_file);
-
-        if let Some(trace) = output.trace_file() {
-            trace_writer = trace.write_to(trace_writer)?;
-        } else if let Some(trace) = relocated {
-            write_encoded_trace_buffered(trace, &mut trace_writer)?;
-        }
-        trace_writer.flush()?;
-    }
-
-    if let Some(ref memory_path) = args.memory_file {
-        let memory_file = std::fs::File::create(memory_path)?;
-        let mut memory_writer = io::BufWriter::with_capacity(5 * 1024 * 1024, memory_file);
-
-        output.write_memory_buffered(&mut memory_writer)?;
-        memory_writer.flush()?;
-    }
+    output.write_binary_files::<Error>(args.trace_file.as_deref(), args.memory_file.as_deref())?;
 
     if let Some(file_path) = args.air_public_input {
         let json = output.get_air_public_input()?.serialize_json()?;
@@ -236,23 +213,8 @@ fn run(args: impl Iterator<Item = String>) -> Result<(), Error> {
     if let (Some(file_path), Some(ref trace_file), Some(ref memory_file)) =
         (args.air_private_input, args.trace_file, args.memory_file)
     {
-        // Get absolute paths of trace_file & memory_file
-        let trace_path = trace_file
-            .as_path()
-            .canonicalize()
-            .unwrap_or(trace_file.clone())
-            .to_string_lossy()
-            .to_string();
-        let memory_path = memory_file
-            .as_path()
-            .canonicalize()
-            .unwrap_or(memory_file.clone())
-            .to_string_lossy()
-            .to_string();
-
-        let json = cairo_runner
-            .get_air_private_input()
-            .to_serializable(trace_path, memory_path)
+        let json = output
+            .get_air_private_input(trace_file, memory_file)
             .serialize_json()
             .map_err(PublicInputError::Serde)?;
         std::fs::write(file_path, json)?;
