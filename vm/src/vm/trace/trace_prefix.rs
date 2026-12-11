@@ -1,15 +1,27 @@
-use super::trace_entry::TraceEntry;
+use super::trace_entry::{RelocatedTraceEntry, TraceEntry};
 
 /// Most Cairo programs execute segment zero with all three offsets below 2^32.
 /// A trace switches to the full representation on its first wider row.
 #[derive(Clone, Copy, Default)]
-pub(super) struct ProgramRow {
+pub(crate) struct ProgramRow {
     pub(super) pc: u32,
     pub(super) ap: u32,
     pub(super) fp: u32,
 }
 
 impl ProgramRow {
+    pub(crate) fn relocate(
+        self,
+        program_base: usize,
+        execution_base: usize,
+    ) -> RelocatedTraceEntry {
+        RelocatedTraceEntry {
+            pc: program_base + self.pc as usize,
+            ap: execution_base + self.ap as usize,
+            fp: execution_base + self.fp as usize,
+        }
+    }
+
     pub(crate) fn expand(&self) -> TraceEntry {
         TraceEntry {
             pc: (0, self.pc as usize).into(),
@@ -53,7 +65,11 @@ impl ProgramTrace {
         self.rows.capacity() + self.omitted
     }
 
-    fn iter(&self) -> impl DoubleEndedIterator<Item = ProgramRow> + '_ {
+    pub(crate) fn plain_rows(&self) -> Option<&[ProgramRow]> {
+        self.frames.is_empty().then_some(&self.rows)
+    }
+
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = ProgramRow> + '_ {
         let sections = self.frames.iter().enumerate().flat_map(move |(i, frame)| {
             let from = i.checked_sub(1).map_or(0, |j| {
                 let prior = &self.frames[j];

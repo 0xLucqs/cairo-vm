@@ -465,6 +465,8 @@ impl BlockEngine {
     }
 
     /// Discover recursive entries before selecting the executable plans for this PC.
+    #[cold]
+    #[inline(never)]
     fn compile_entry(
         &mut self,
         slot: usize,
@@ -523,6 +525,8 @@ impl BlockEngine {
         plan.array_index = self.array_loops.iter().position(|p| p.entry() == pc);
     }
 
+    // Keep the steady dispatch frame alive across consecutive cached entries.
+    #[inline(always)]
     fn execute_at(
         &mut self,
         vm: &mut VirtualMachine,

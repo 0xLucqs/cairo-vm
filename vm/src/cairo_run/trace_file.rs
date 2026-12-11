@@ -90,8 +90,28 @@ impl TraceFile {
         repeated: Option<&(RelocatedTraceEntry, usize)>,
         dest: &mut BufWriter<W>,
     ) -> Result<(), EncodeTraceError> {
-        let prefix = self.prefix.iter().map(|row| self.relocate(&row));
-        write_trace_parts_buffered(prefix, repeated, dest)
+        match &self.prefix {
+            TracePrefix::Full(rows) => {
+                let prefix = rows.iter().map(|row| self.relocate(row));
+                write_trace_parts_buffered(prefix, repeated, dest)
+            }
+            TracePrefix::Program(trace) => {
+                // Compact PCs always refer to segment zero. take_from validated both bases.
+                let program_base = self.relocation_table[0];
+                let execution_base = self.relocation_table[1];
+                if let Some(rows) = trace.plain_rows() {
+                    let prefix = rows
+                        .iter()
+                        .map(|row| row.relocate(program_base, execution_base));
+                    write_trace_parts_buffered(prefix, repeated, dest)
+                } else {
+                    let prefix = trace
+                        .iter()
+                        .map(|row| row.relocate(program_base, execution_base));
+                    write_trace_parts_buffered(prefix, repeated, dest)
+                }
+            }
+        }
     }
 
     fn summary(&self) -> TraceSummary {
