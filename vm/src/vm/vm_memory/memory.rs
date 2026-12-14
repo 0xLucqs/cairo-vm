@@ -883,7 +883,7 @@ impl Memory {
     pub fn is_accessed(&self, addr: &Relocatable) -> Result<bool, MemoryError> {
         Ok(self
             .get_cell(*addr)
-            .ok_or(MemoryError::UnknownMemoryCell(Box::new(*addr)))?
+            .ok_or_else(|| MemoryError::UnknownMemoryCell(Box::new(*addr)))?
             .is_accessed())
     }
 
@@ -2031,6 +2031,27 @@ mod memory_tests {
             Memory::relocate_address((-2, 0).into(), &memory.relocation_rules).unwrap(),
             MaybeRelocatable::RelocatableValue((3, 0).into()),
         );
+    }
+
+    #[test]
+    fn access_queries_distinguish_holes_from_unknown_addresses() {
+        let mut memory = memory![((0, 1), 7)];
+        memory.temp_data.push(Vec::new());
+        memory.insert((-1, 1).into(), 9u32).unwrap();
+        for segment in [0, -1] {
+            for offset in [0, 1] {
+                let address = (segment, offset).into();
+                assert_eq!(memory.is_accessed(&address), Ok(false));
+                memory.mark_as_accessed(address);
+                assert_eq!(memory.is_accessed(&address), Ok(true));
+            }
+        }
+        for address in [(0, 2), (-1, 2), (1, 0), (-2, 0)].map(Relocatable::from) {
+            assert_eq!(
+                memory.is_accessed(&address),
+                Err(MemoryError::UnknownMemoryCell(Box::new(address)))
+            );
+        }
     }
 
     #[test]
