@@ -17,6 +17,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::thread;
 
+mod pedersen;
+
+const MODULUS: [u64; 4] = [(1_u64 << 59) + 17, 0, 0, 1];
 const BATCH_SIZE: usize = 8192;
 const MIN_HASHES_PER_WORKER: usize = 64;
 const MAX_WORKERS: usize = 8;
@@ -27,7 +30,7 @@ type HashJob = ([Felt252; 2], Felt252);
 fn hash_batch(jobs: &mut [HashJob]) -> bool {
     fn compute(chunk: &mut [HashJob]) {
         for ([x, y], result) in chunk {
-            *result = Pedersen::hash(x, y);
+            *result = pedersen::hash(x, y);
         }
     }
 
@@ -131,7 +134,11 @@ impl HashBuiltinRunner {
                     return Ok(Some((*hash).into()));
                 }
             }
-            let result = Pedersen::hash(num_b, num_a);
+            let result = if num_b.to_raw() < MODULUS && num_a.to_raw() < MODULUS {
+                pedersen::hash(num_b, num_a)
+            } else {
+                Pedersen::hash(num_b, num_a)
+            };
             *last_hash = Some((inputs, result));
             return Ok(Some(MaybeRelocatable::from(result)));
         }
@@ -147,7 +154,6 @@ impl HashBuiltinRunner {
     ) -> Result<usize, VirtualMachineError> {
         const STRIDE: usize = CELLS_PER_HASH as usize;
         const OUTPUT: usize = INPUT_CELLS_PER_HASH as usize;
-        const MODULUS: [u64; 4] = [(1_u64 << 59) + 17, 0, 0, 1];
         let mut done = 0;
         let mut verified = self.verified_addresses.borrow_mut();
         let mut indices = HashMap::new();

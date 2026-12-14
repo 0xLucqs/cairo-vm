@@ -910,6 +910,7 @@ dependencies = [
  "sha2",
  "sha3",
  "starknet-crypto",
+ "starknet-curve",
  "starknet-types-core 0.2.4",
  "thiserror",
  "tracing",

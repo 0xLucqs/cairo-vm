@@ -8,6 +8,10 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 
+[build-dependencies]
+starknet-curve = "0.6.0"
+starknet-types-core = { version = "0.2.4", default-features = false, features = ["curve"] }
+
 [features]
 tracer = []
 cairo-0-secp-hints = []
