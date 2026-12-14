@@ -944,16 +944,18 @@ impl CairoRunner {
 
     /// Count the number of holes present in the segments.
     pub fn get_memory_holes(&self) -> Result<usize, MemoryError> {
-        // Grab builtin segment indexes, except for the output builtin
-        let builtin_segment_indexes: HashSet<usize> = self
-            .vm
+        self.vm
+            .segments
+            .get_memory_holes(self.non_output_builtin_segments())
+    }
+
+    fn non_output_builtin_segments(&self) -> HashSet<usize> {
+        self.vm
             .builtin_runners
             .iter()
             .filter(|b| b.name() != BuiltinName::output)
             .map(|b| b.base())
-            .collect();
-
-        self.vm.segments.get_memory_holes(builtin_segment_indexes)
+            .collect()
     }
 
     /// Check if there are enough trace cells to fill the entire diluted checks.
@@ -1181,14 +1183,19 @@ impl CairoRunner {
     }
 
     pub fn get_execution_resources(&self) -> Result<ExecutionResources, RunnerError> {
+        self.execution_resources_with_holes(self.get_memory_holes()?)
+    }
+
+    fn execution_resources_with_holes(
+        &self,
+        n_memory_holes: usize,
+    ) -> Result<ExecutionResources, RunnerError> {
         let n_steps = self
             .vm
             .trace
             .as_ref()
             .map(|x| x.len())
             .unwrap_or(self.vm.current_step);
-        let n_memory_holes = self.get_memory_holes()?;
-
         let mut builtin_instance_counter = BTreeMap::new();
         for builtin_runner in &self.vm.builtin_runners {
             builtin_instance_counter.insert(
@@ -1526,10 +1533,14 @@ impl CairoRunner {
             extra_segments,
         };
 
+        let (memory, holes) = self
+            .vm
+            .segments
+            .pie_memory_and_holes(self.non_output_builtin_segments())?;
         Ok(CairoPie {
             metadata,
-            memory: (&self.vm.segments.memory).into(),
-            execution_resources: self.get_execution_resources()?,
+            memory,
+            execution_resources: self.execution_resources_with_holes(holes)?,
             additional_data: CairoPieAdditionalData(
                 self.vm
                     .builtin_runners

@@ -210,24 +210,43 @@ impl MemorySegmentManager {
         &self,
         builtin_segment_indexes: HashSet<usize>,
     ) -> Result<usize, MemoryError> {
-        let data = &self.memory.data;
+        self.memory_holes_with(builtin_segment_indexes, |i| {
+            self.memory
+                .get_amount_of_accessed_addresses_for_segment(i)
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn pie_memory_and_holes(
+        &self,
+        builtin_segment_indexes: HashSet<usize>,
+    ) -> Result<(CairoPieMemory, usize), MemoryError> {
+        let mut accesses = Vec::with_capacity(self.num_segments());
+        let memory = self.memory.pie_memory(|count| accesses.push(count));
+        let holes = self.memory_holes_with(builtin_segment_indexes, |i| accesses[i])?;
+        Ok((memory, holes))
+    }
+
+    fn memory_holes_with(
+        &self,
+        builtin_segment_indexes: HashSet<usize>,
+        count_accesses: impl Fn(usize) -> usize,
+    ) -> Result<usize, MemoryError> {
         let mut memory_holes = 0;
-        for i in 0..data.len() {
-            // Instead of marking all of the builtin segment's address as accessed, we just skip them when counting memory holes
-            // Output builtin is extempt from this behaviour
+        for i in 0..self.num_segments() {
+            // Non-output builtins are treated as fully accessed.
             if builtin_segment_indexes.contains(&i) {
                 continue;
             }
-            let accessed_amount =
-                // Instead of marking the values in the zero segment until zero_segment_size as accessed we use zero_segment_size as accessed_amount
-                if self.has_zero_segment() && i == self.zero_segment_index {
-                    self.zero_segment_size
-                } else {
-                    match self.memory.get_amount_of_accessed_addresses_for_segment(i) {
-                        Some(accessed_amount) if accessed_amount > 0 => accessed_amount,
-                        _ => continue,
-                    }
-                };
+            let accessed_amount = if self.has_zero_segment() && i == self.zero_segment_index {
+                self.zero_segment_size
+            } else {
+                let accessed = count_accesses(i);
+                if accessed == 0 {
+                    continue;
+                }
+                accessed
+            };
             let segment_size = self
                 .get_segment_size(i)
                 .ok_or(MemoryError::MissingSegmentUsedSizes)?;
@@ -680,6 +699,60 @@ mod tests {
             segment_manager.is_valid_memory_value(&mayberelocatable!(1)),
             Ok(true),
         );
+    }
+
+    #[test]
+    fn pie_export_matches_segment_order_and_resource_accounting() {
+        let mut segments = MemorySegmentManager::new();
+        let mut expected = Vec::new();
+        for (index, stride) in [1, 2, 31, 4096].into_iter().enumerate() {
+            let base = segments.add();
+            for offset in (0..4097).step_by(stride) {
+                let value = if offset % 3 == 0 {
+                    MaybeRelocatable::from((index as isize, offset))
+                } else {
+                    MaybeRelocatable::from(Felt252::from(offset))
+                };
+                segments
+                    .memory
+                    .insert((base + offset).unwrap(), &value)
+                    .unwrap();
+                expected.push(((index, offset), value));
+            }
+            // Mark some holes too. An accessed empty cell must not count.
+            if index != 2 {
+                for offset in (0..4097usize).step_by(5) {
+                    segments.memory.mark_as_accessed((base + offset).unwrap());
+                }
+            }
+        }
+        segments.add();
+        let temporary = segments.add_temporary_segment();
+        segments.memory.insert(temporary, 7u32).unwrap();
+        let zero = segments.add_zero_segment(3);
+        expected.extend((0..3).map(|i| ((zero, i), Felt252::ZERO.into())));
+        segments.compute_effective_sizes();
+        segments.segment_sizes.insert(zero, 5);
+        let builtins = HashSet::from([1]);
+        let (memory, holes) = segments.pie_memory_and_holes(builtins.clone()).unwrap();
+        assert_eq!(memory.0, expected);
+        assert_eq!(holes, segments.get_memory_holes(builtins).unwrap());
+        assert_eq!(holes, (4097 - 820) + (4097 - 1) + (5 - 3));
+    }
+
+    #[test]
+    fn pie_export_reports_the_same_first_invalid_segment() {
+        let mut segments = MemorySegmentManager::new();
+        segments.memory = memory![((0, 0), 1), ((1, 0), 2)];
+        segments.memory.mark_as_accessed((0, 0).into());
+        segments.memory.mark_as_accessed((1, 0).into());
+        for sizes in [None, Some(vec![0, 0]), Some(vec![1, 0])] {
+            segments.segment_used_sizes = sizes;
+            assert_eq!(
+                segments.pie_memory_and_holes(HashSet::new()).unwrap_err(),
+                segments.get_memory_holes(HashSet::new()).unwrap_err()
+            );
+        }
     }
 
     #[test]

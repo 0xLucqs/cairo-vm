@@ -927,19 +927,30 @@ impl Memory {
         self.mark_as_accessed(key);
         Ok(())
     }
+
+    /// Export in segment order and count accesses without rescanning the cells.
+    pub(super) fn pie_memory(&self, mut report_accesses: impl FnMut(usize)) -> CairoPieMemory {
+        let mut pie_memory = Vec::new();
+        // Segment lengths include holes. If this upper bound doesn't fit,
+        // fall back to growing the vector as populated cells are encountered.
+        let _ = pie_memory.try_reserve_exact(self.data.iter().map(Vec::len).sum());
+        for (i, segment) in self.data.iter().enumerate() {
+            let mut accessed = 0;
+            for (j, cell) in segment.iter().enumerate() {
+                if let Some(value) = cell.get_value() {
+                    accessed += usize::from(cell.is_accessed());
+                    pie_memory.push(((i, j), value));
+                }
+            }
+            report_accesses(accessed);
+        }
+        CairoPieMemory(pie_memory)
+    }
 }
 
 impl From<&Memory> for CairoPieMemory {
-    fn from(mem: &Memory) -> CairoPieMemory {
-        let mut pie_memory = Vec::default();
-        for (i, segment) in mem.data.iter().enumerate() {
-            for (j, cell) in segment.iter().enumerate() {
-                if let Some(value) = cell.get_value() {
-                    pie_memory.push(((i, j), value))
-                }
-            }
-        }
-        CairoPieMemory(pie_memory)
+    fn from(mem: &Memory) -> Self {
+        mem.pie_memory(|_| {})
     }
 }
 
