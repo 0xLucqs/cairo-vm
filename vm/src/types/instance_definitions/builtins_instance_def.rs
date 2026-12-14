@@ -29,6 +29,23 @@ pub(crate) struct BuiltinsInstanceDef {
 }
 
 impl BuiltinsInstanceDef {
+    /// Full set for Stwo and function runners, which supply ratios directly.
+    pub(crate) fn with_ratios(ratio: Option<u32>, pedersen_ratio: Option<u32>) -> Self {
+        Self {
+            output: true,
+            pedersen: Some(PedersenInstanceDef::new(pedersen_ratio)),
+            range_check: Some(RangeCheckInstanceDef::new(ratio)),
+            ecdsa: Some(EcdsaInstanceDef::new(ratio)),
+            bitwise: Some(BitwiseInstanceDef::new(ratio)),
+            ec_op: Some(EcOpInstanceDef::new(ratio)),
+            keccak: Some(KeccakInstanceDef::new(ratio)),
+            poseidon: Some(PoseidonInstanceDef::new(ratio)),
+            range_check96: Some(RangeCheckInstanceDef::new(ratio)),
+            add_mod: Some(ModInstanceDef::new(ratio, 1, 96)),
+            mul_mod: Some(ModInstanceDef::new(ratio, 1, 96)),
+        }
+    }
+
     pub(crate) fn plain() -> BuiltinsInstanceDef {
         BuiltinsInstanceDef {
             output: false,

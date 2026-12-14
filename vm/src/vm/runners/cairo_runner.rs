@@ -2,7 +2,7 @@ use crate::vm::{trace::trace_entry::TraceEntry, vm_core::VirtualMachineConfig};
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign},
 };
 
@@ -11,10 +11,7 @@ use crate::{
     air_public_input::{PublicInput, PublicInputError},
     math_utils::safe_div_usize,
     types::builtin_name::BuiltinName,
-    vm::{
-        runners::builtin_runner::SegmentArenaBuiltinRunner,
-        trace::trace_entry::{RelocatedTraceEntry, TraceSummary},
-    },
+    vm::trace::trace_entry::{RelocatedTraceEntry, TraceSummary},
     Felt252,
 };
 
@@ -27,7 +24,6 @@ use crate::{
         program::Program,
         relocatable::{relocate_address, relocate_value, MaybeRelocatable, Relocatable},
     },
-    utils::is_subsequence,
     vm::{
         errors::{
             memory_errors::{InsufficientAllocatedCellsError, MemoryError},
@@ -35,30 +31,18 @@ use crate::{
             trace_errors::TraceError,
             vm_errors::VirtualMachineError,
         },
-        {
-            runners::builtin_runner::{
-                BitwiseBuiltinRunner, BuiltinRunner, EcOpBuiltinRunner, HashBuiltinRunner,
-                OutputBuiltinRunner, RangeCheckBuiltinRunner, SignatureBuiltinRunner,
-            },
-            vm_core::ExtendedExecutionResourceType,
-            vm_core::VirtualMachine,
-        },
+        runners::builtin_runner::BuiltinRunner,
+        vm_core::{ExtendedExecutionResourceType, VirtualMachine},
     },
 };
 use num_integer::div_rem;
 use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
-use super::{builtin_runner::ModBuiltinRunner, cairo_pie::CairoPieAdditionalData};
-use super::{
-    builtin_runner::{
-        KeccakBuiltinRunner, PoseidonBuiltinRunner, RC_N_PARTS_96, RC_N_PARTS_STANDARD,
-    },
-    cairo_pie::{self, CairoPie, CairoPieMetadata, CairoPieVersion},
-};
-use crate::types::instance_definitions::mod_instance_def::ModInstanceDef;
+use super::cairo_pie::{self, CairoPie, CairoPieAdditionalData, CairoPieMetadata, CairoPieVersion};
 use tracing::{info, trace};
 
+mod builtins;
 mod squash_dict;
 
 pub const ORDERED_BUILTIN_LIST: &[BuiltinName] = &[
@@ -297,20 +281,16 @@ impl CairoRunner {
         allowed_builtins: &[BuiltinName],
     ) -> Result<Relocatable, RunnerError> {
         self.initialize_builtins_stwo(allowed_builtins)?;
-        self.initialize_segments(None);
-        let end = self.initialize_main_entrypoint()?;
-        for builtin_runner in self.vm.builtin_runners.iter_mut() {
-            if let BuiltinRunner::Mod(runner) = builtin_runner {
-                runner.initialize_zero_segment(&mut self.vm.segments);
-            }
-        }
-        self.initialize_vm()?;
-        Ok(end)
+        self.initialize_after_builtins()
     }
 
     pub fn initialize(&mut self, allow_missing_builtins: bool) -> Result<Relocatable, RunnerError> {
         info!("Initializing builtins.");
         self.initialize_builtins(allow_missing_builtins)?;
+        self.initialize_after_builtins()
+    }
+
+    fn initialize_after_builtins(&mut self) -> Result<Relocatable, RunnerError> {
         info!("Initializing segments.");
         self.initialize_segments(None);
         info!("Initializing main entrypoint.");
@@ -326,269 +306,9 @@ impl CairoRunner {
         Ok(end)
     }
 
-    /// Creates the builtin runners according to the builtins used by the program and the selected layout
-    /// When running in proof_mode, all builtins in the layout will be created, and only those in the program will be included
-    /// When not running in proof_mode, only program builtins will be created and included
-    /// Unless `allow_missing_builtins` is set to true, an error will be returned if a builtin is included in the program but not on the layout
-    ///
-    /// NOTE: 'included' does not refer to the builtin being included in the builtin runners but rather to the flag `included` in a builtin.
-    pub fn initialize_builtins(&mut self, allow_missing_builtins: bool) -> Result<(), RunnerError> {
-        if !is_subsequence(&self.program.builtins, ORDERED_BUILTIN_LIST) {
-            return Err(RunnerError::DisorderedBuiltins);
-        };
-        let mut program_builtins: HashSet<&BuiltinName> = self.program.builtins.iter().collect();
-
-        if self.layout.builtins.output {
-            let included = program_builtins.remove(&BuiltinName::output);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(OutputBuiltinRunner::new(included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.pedersen.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::pedersen);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(HashBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.range_check.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::range_check);
-            if included || self.is_proof_mode() {
-                self.vm.builtin_runners.push(
-                    RangeCheckBuiltinRunner::<RC_N_PARTS_STANDARD>::new_with_low_ratio(
-                        instance_def.ratio,
-                        included,
-                    )
-                    .into(),
-                );
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.ecdsa.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::ecdsa);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(SignatureBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.bitwise.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::bitwise);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(BitwiseBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.ec_op.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::ec_op);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(EcOpBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.keccak.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::keccak);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(KeccakBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.poseidon.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::poseidon);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(PoseidonBuiltinRunner::new(instance_def.ratio, included).into());
-            }
-        }
-
-        if let Some(instance_def) = self.layout.builtins.range_check96.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::range_check96);
-            if included || self.is_proof_mode() {
-                self.vm.builtin_runners.push(
-                    RangeCheckBuiltinRunner::<RC_N_PARTS_96>::new_with_low_ratio(
-                        instance_def.ratio,
-                        included,
-                    )
-                    .into(),
-                );
-            }
-        }
-        if let Some(instance_def) = self.layout.builtins.add_mod.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::add_mod);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(ModBuiltinRunner::new_add_mod(instance_def, included).into());
-            }
-        }
-        if let Some(instance_def) = self.layout.builtins.mul_mod.as_ref() {
-            let included = program_builtins.remove(&BuiltinName::mul_mod);
-            if included || self.is_proof_mode() {
-                self.vm
-                    .builtin_runners
-                    .push(ModBuiltinRunner::new_mul_mod(instance_def, included).into());
-            }
-        }
-        if !program_builtins.is_empty() && !allow_missing_builtins {
-            return Err(RunnerError::NoBuiltinForInstance(Box::new((
-                program_builtins.iter().map(|n| **n).collect(),
-                self.layout.name,
-            ))));
-        }
-
-        Ok(())
-    }
-
-    /// Creates builtin runners for Stwo mode.
-    /// All `allowed_builtins` are created unconditionally with no ratios (dynamic allocation).
-    /// Program builtins must be a subset of `allowed_builtins`.
-    /// ECDSA and Keccak are not supported.
-    fn initialize_builtins_stwo(
-        &mut self,
-        allowed_builtins: &[BuiltinName],
-    ) -> Result<(), RunnerError> {
-        let allowed: HashSet<BuiltinName> = allowed_builtins.iter().copied().collect();
-
-        // Reject unsupported builtins
-        for name in &[BuiltinName::ecdsa, BuiltinName::keccak] {
-            if allowed.contains(name) {
-                return Err(RunnerError::UnsupportedStwoBuiltin(*name));
-            }
-        }
-
-        // Verify program builtins are a subset of allowed builtins
-        for builtin_name in &self.program.builtins {
-            if *builtin_name == BuiltinName::segment_arena {
-                continue;
-            }
-            if !allowed.contains(builtin_name) {
-                return Err(RunnerError::UnsupportedStwoBuiltin(*builtin_name));
-            }
-        }
-
-        // Create builtins in canonical order, all with None ratio.
-        // In ExecutionMode, only create runners for program builtins (matching
-        // legacy behavior) so that segment indices are compatible with CairoPie.
-        let proof_mode = self.is_proof_mode();
-        for name in ORDERED_BUILTIN_LIST {
-            if !allowed.contains(name) {
-                continue;
-            }
-            let included = self.program.builtins.contains(name);
-            if !proof_mode && !included {
-                continue;
-            }
-            match name {
-                BuiltinName::output => self
-                    .vm
-                    .builtin_runners
-                    .push(OutputBuiltinRunner::new(included).into()),
-                BuiltinName::pedersen => self
-                    .vm
-                    .builtin_runners
-                    .push(HashBuiltinRunner::new(None, included).into()),
-                BuiltinName::range_check => self.vm.builtin_runners.push(
-                    RangeCheckBuiltinRunner::<RC_N_PARTS_STANDARD>::new(None, included).into(),
-                ),
-                BuiltinName::bitwise => self
-                    .vm
-                    .builtin_runners
-                    .push(BitwiseBuiltinRunner::new(None, included).into()),
-                BuiltinName::ec_op => self
-                    .vm
-                    .builtin_runners
-                    .push(EcOpBuiltinRunner::new(None, included).into()),
-                BuiltinName::poseidon => self
-                    .vm
-                    .builtin_runners
-                    .push(PoseidonBuiltinRunner::new(None, included).into()),
-                BuiltinName::range_check96 => self
-                    .vm
-                    .builtin_runners
-                    .push(RangeCheckBuiltinRunner::<RC_N_PARTS_96>::new(None, included).into()),
-                BuiltinName::add_mod => self.vm.builtin_runners.push(
-                    ModBuiltinRunner::new_add_mod(&ModInstanceDef::new(None, 1, 96), included)
-                        .into(),
-                ),
-                BuiltinName::mul_mod => self.vm.builtin_runners.push(
-                    ModBuiltinRunner::new_mul_mod(&ModInstanceDef::new(None, 1, 96), included)
-                        .into(),
-                ),
-                _ => return Err(RunnerError::UnsupportedStwoBuiltin(*name)),
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn is_proof_mode(&self) -> bool {
         self.runner_mode == RunnerMode::ProofModeCanonical
             || self.runner_mode == RunnerMode::ProofModeCairo1
-    }
-
-    // Initialize all program builtins. Values used are the original one from the CairoFunctionRunner
-    // Values extracted from here: https://github.com/starkware-libs/cairo-lang/blob/4fb83010ab77aa7ead0c9df4b0c05e030bc70b87/src/starkware/cairo/common/cairo_function_runner.py#L28
-    pub fn initialize_program_builtins(&mut self) -> Result<(), RunnerError> {
-        fn initialize_builtin(name: BuiltinName, vm: &mut VirtualMachine) {
-            match name {
-                BuiltinName::pedersen => vm
-                    .builtin_runners
-                    .push(HashBuiltinRunner::new(Some(32), true).into()),
-                BuiltinName::range_check => vm.builtin_runners.push(
-                    RangeCheckBuiltinRunner::<RC_N_PARTS_STANDARD>::new(Some(1), true).into(),
-                ),
-                BuiltinName::output => vm
-                    .builtin_runners
-                    .push(OutputBuiltinRunner::new(true).into()),
-                BuiltinName::ecdsa => vm
-                    .builtin_runners
-                    .push(SignatureBuiltinRunner::new(Some(1), true).into()),
-                BuiltinName::bitwise => vm
-                    .builtin_runners
-                    .push(BitwiseBuiltinRunner::new(Some(1), true).into()),
-                BuiltinName::ec_op => vm
-                    .builtin_runners
-                    .push(EcOpBuiltinRunner::new(Some(1), true).into()),
-                BuiltinName::keccak => vm
-                    .builtin_runners
-                    .push(KeccakBuiltinRunner::new(Some(1), true).into()),
-                BuiltinName::poseidon => vm
-                    .builtin_runners
-                    .push(PoseidonBuiltinRunner::new(Some(1), true).into()),
-                BuiltinName::segment_arena => vm
-                    .builtin_runners
-                    .push(SegmentArenaBuiltinRunner::new(true).into()),
-                BuiltinName::range_check96 => vm
-                    .builtin_runners
-                    .push(RangeCheckBuiltinRunner::<RC_N_PARTS_96>::new(Some(1), true).into()),
-                BuiltinName::add_mod => vm.builtin_runners.push(
-                    ModBuiltinRunner::new_add_mod(&ModInstanceDef::new(Some(1), 1, 96), true)
-                        .into(),
-                ),
-                BuiltinName::mul_mod => vm.builtin_runners.push(
-                    ModBuiltinRunner::new_mul_mod(&ModInstanceDef::new(Some(1), 1, 96), true)
-                        .into(),
-                ),
-            }
-        }
-
-        for builtin_name in &self.program.builtins {
-            initialize_builtin(*builtin_name, &mut self.vm);
-        }
-        Ok(())
     }
 
     ///Creates the necessary segments for the program, execution, and each builtin on the MemorySegmentManager and stores the first adress of each of this new segments as each owner's base
@@ -655,20 +375,18 @@ impl CairoRunner {
     ///If self.is_proof_mode() == True, the execution starts from the start label rather then the main() function.
     ///Returns the value of the program counter after returning from main.
     fn initialize_main_entrypoint(&mut self) -> Result<Relocatable, RunnerError> {
-        let mut stack = Vec::new();
-        {
-            let builtin_runners = self
+        let mut stack = Vec::with_capacity(self.program.builtins.len() + 2);
+        for name in &self.program.builtins {
+            // When a caller provides duplicate runners, the last one wins.
+            if let Some(runner) = self
                 .vm
                 .builtin_runners
                 .iter()
-                .map(|b| (b.name(), b))
-                .collect::<HashMap<_, _>>();
-            for builtin_name in &self.program.builtins {
-                if let Some(builtin_runner) = builtin_runners.get(builtin_name) {
-                    stack.append(&mut builtin_runner.initial_stack());
-                } else {
-                    stack.push(Felt252::ZERO.into())
-                }
+                .rfind(|runner| runner.name() == *name)
+            {
+                stack.extend(runner.initial_stack());
+            } else {
+                stack.push(Felt252::ZERO.into());
             }
         }
 
@@ -944,17 +662,18 @@ impl CairoRunner {
 
     /// Count the number of holes present in the segments.
     pub fn get_memory_holes(&self) -> Result<usize, MemoryError> {
+        let builtins = self.non_output_builtin_segments();
         self.vm
             .segments
-            .get_memory_holes(self.non_output_builtin_segments())
+            .count_memory_holes(|i| builtins.contains(&i))
     }
 
-    fn non_output_builtin_segments(&self) -> HashSet<usize> {
+    fn non_output_builtin_segments(&self) -> Vec<usize> {
         self.vm
             .builtin_runners
             .iter()
             .filter(|b| b.name() != BuiltinName::output)
-            .map(|b| b.base())
+            .map(BuiltinRunner::base)
             .collect()
     }
 
@@ -1159,27 +878,22 @@ impl CairoRunner {
         Ok(builtin_segment_info)
     }
 
-    // Returns a map from builtin's name wihout the "_builtin" suffix to its base's segment index and stop_ptr offset
-    // Aka the builtin's segment number and its maximum offset
+    /// Return the base segment and stop offset of each builtin.
     pub fn get_builtin_segment_info_for_pie(
         &self,
     ) -> Result<HashMap<BuiltinName, cairo_pie::SegmentInfo>, RunnerError> {
-        let mut builtin_segment_info = HashMap::new();
+        self.pie_builtin_segments().collect()
+    }
 
-        for builtin in &self.vm.builtin_runners {
+    fn pie_builtin_segments(
+        &self,
+    ) -> impl Iterator<Item = Result<(BuiltinName, cairo_pie::SegmentInfo), RunnerError>> + '_ {
+        self.vm.builtin_runners.iter().map(|builtin| {
+            let name = builtin.name();
             let (index, stop_ptr) = builtin.get_memory_segment_addresses();
-
-            builtin_segment_info.insert(
-                builtin.name(),
-                (
-                    index as isize,
-                    stop_ptr.ok_or_else(|| RunnerError::NoStopPointer(Box::new(builtin.name())))?,
-                )
-                    .into(),
-            );
-        }
-
-        Ok(builtin_segment_info)
+            let size = stop_ptr.ok_or_else(|| RunnerError::NoStopPointer(Box::new(name)))?;
+            Ok((name, (index as isize, size).into()))
+        })
     }
 
     pub fn get_execution_resources(&self) -> Result<ExecutionResources, RunnerError> {
@@ -1453,11 +1167,9 @@ impl CairoRunner {
         let program_base = self.program_base.ok_or(RunnerError::NoProgBase)?;
         let execution_base = self.execution_base.ok_or(RunnerError::NoExecBase)?;
 
-        let builtin_segments = self.get_builtin_segment_info_for_pie()?;
-        let mut known_segment_indices = HashSet::new();
-        for info in builtin_segments.values() {
-            known_segment_indices.insert(info.index);
-        }
+        let builtin_segments = self
+            .pie_builtin_segments()
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let n_used_builtins = self.program.builtins_len();
         let return_fp_addr = (execution_base + n_used_builtins)?;
         let return_fp = self.vm.get_relocatable(return_fp_addr)?;
@@ -1483,39 +1195,27 @@ impl CairoRunner {
             return Err(RunnerError::UnexpectedRetPcSegmentSize);
         }
 
-        if program_base.offset != 0 {
-            return Err(RunnerError::ProgramBaseOffsetNotZero);
+        let mut known = Vec::with_capacity(4 + builtin_segments.len());
+        for (base, error) in [
+            (program_base, RunnerError::ProgramBaseOffsetNotZero),
+            (execution_base, RunnerError::ExecBaseOffsetNotZero),
+            (return_fp, RunnerError::RetFpOffsetNotZero),
+            (return_pc, RunnerError::RetPcOffsetNotZero),
+        ] {
+            if base.offset != 0 {
+                return Err(error);
+            }
+            known.push(base.segment_index);
         }
-        known_segment_indices.insert(program_base.segment_index);
-
-        if execution_base.offset != 0 {
-            return Err(RunnerError::ExecBaseOffsetNotZero);
-        }
-        known_segment_indices.insert(execution_base.segment_index);
-
-        if return_fp.offset != 0 {
-            return Err(RunnerError::RetFpOffsetNotZero);
-        }
-        known_segment_indices.insert(return_fp.segment_index);
-
-        if return_pc.offset != 0 {
-            return Err(RunnerError::RetPcOffsetNotZero);
-        }
-        known_segment_indices.insert(return_pc.segment_index);
-
-        // Put all the remaining segments in extra_segments.
-        let mut extra_segments = Vec::default();
+        known.extend(builtin_segments.values().map(|segment| segment.index));
+        let mut extra_segments = Vec::new();
         for index in 0..self.vm.segments.num_segments() {
-            if !known_segment_indices.contains(&(index as isize)) {
-                extra_segments.push(
-                    (
-                        index as isize,
-                        self.vm
-                            .get_segment_size(index)
-                            .ok_or(MemoryError::MissingSegmentUsedSizes)?,
-                    )
-                        .into(),
-                );
+            if !known.contains(&(index as isize)) {
+                let size = self
+                    .vm
+                    .get_segment_size(index)
+                    .ok_or(MemoryError::MissingSegmentUsedSizes)?;
+                extra_segments.push((index as isize, size).into());
             }
         }
 
@@ -1529,14 +1229,14 @@ impl CairoRunner {
             execution_segment: (execution_base.segment_index, execution_size).into(),
             ret_fp_segment: (return_fp.segment_index, 0).into(),
             ret_pc_segment: (return_pc.segment_index, 0).into(),
-            builtin_segments: builtin_segments.into_iter().collect(),
+            builtin_segments,
             extra_segments,
         };
 
         let (memory, holes) = self
             .vm
             .segments
-            .pie_memory_and_holes(self.non_output_builtin_segments())?;
+            .pie_memory_and_holes(&self.non_output_builtin_segments())?;
         Ok(CairoPie {
             metadata,
             memory,
@@ -1751,6 +1451,9 @@ mod tests {
     use crate::types::instance_definitions::bitwise_instance_def::CELLS_PER_BITWISE;
     use crate::types::instance_definitions::keccak_instance_def::CELLS_PER_KECCAK;
     use crate::types::layout_name::LayoutName;
+    use crate::vm::runners::builtin_runner::{
+        BitwiseBuiltinRunner, OutputBuiltinRunner, RangeCheckBuiltinRunner, RC_N_PARTS_STANDARD,
+    };
     use crate::vm::vm_core::DEFAULT_MAX_TRACEBACK_ENTRIES;
     use crate::vm::vm_memory::memory::MemoryCell;
     use std::collections::{HashMap, HashSet};
@@ -4483,6 +4186,50 @@ mod tests {
     }
 
     #[test]
+    fn function_and_stwo_runners_keep_their_own_order_and_ratios() {
+        let mut program = program!();
+        program.builtins = ORDERED_BUILTIN_LIST.iter().rev().copied().collect();
+        program.builtins.push(BuiltinName::segment_arena);
+        let mut runner = cairo_runner!(program);
+        runner.initialize_program_builtins().unwrap();
+        let builtins = runner.vm.get_builtin_runners();
+        assert_eq!(builtins.len(), runner.program.builtins.len());
+        for (builtin, &name) in builtins.iter().zip(&runner.program.builtins) {
+            assert_eq!(builtin.name(), name);
+            let expected = match name {
+                BuiltinName::output | BuiltinName::segment_arena => None,
+                BuiltinName::pedersen => Some(32),
+                _ => Some(1),
+            };
+            assert_eq!(builtin.ratio(), expected, "{name:?}");
+        }
+
+        let program = program![BuiltinName::pedersen, BuiltinName::range_check96];
+        let mut runner = cairo_runner!(program);
+        runner
+            .initialize_builtins_stwo(&[
+                BuiltinName::range_check96,
+                BuiltinName::output,
+                BuiltinName::pedersen,
+                BuiltinName::pedersen,
+            ])
+            .unwrap();
+        let actual: Vec<_> = runner
+            .vm
+            .get_builtin_runners()
+            .iter()
+            .map(|r| (r.name(), r.ratio()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (BuiltinName::pedersen, None),
+                (BuiltinName::range_check96, None)
+            ]
+        );
+    }
+
+    #[test]
     fn initialize_all_program_builtins() {
         let mut program = program!();
 
@@ -5662,6 +5409,7 @@ mod tests {
     #[test]
     #[cfg(feature = "test_utils")]
     fn test_simulated_builtins() {
+        use crate::vm::runners::builtin_runner::EcOpBuiltinRunner;
         let program_bytes = include_bytes!("../../../../cairo_programs/simulated_builtins.json");
         let program =
             Program::from_bytes(program_bytes, Some("main")).expect("failed to read program");

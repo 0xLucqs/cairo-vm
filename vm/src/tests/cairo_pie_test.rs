@@ -5,6 +5,7 @@ use crate::{
 
 use std::collections::BTreeMap;
 
+use crate::vm::errors::cairo_pie_errors::CairoPieValidationError;
 use crate::{
     cairo_run::{cairo_run, Cairo0RunConfig},
     hint_processor::builtin_hint_processor::builtin_hint_processor_definition::BuiltinHintProcessor,
@@ -274,4 +275,63 @@ fn run_pie_validity_checks_integration() {
     // Obtain the pie
     let cairo_pie = runner.get_cairo_pie().expect("Failed to get pie");
     assert!(cairo_pie.run_validity_checks().is_ok())
+}
+
+#[test]
+fn pie_segment_boundaries_follow_program_order() {
+    // Pedersen precedes range_check here, unlike the builtin map's key order.
+    let mut pie = cairo_run(
+        include_bytes!("../../../cairo_programs/pedersen_test.json"),
+        &Cairo0RunConfig {
+            layout: LayoutName::all_cairo,
+            ..Default::default()
+        },
+        &mut BuiltinHintProcessor::new_empty(),
+    )
+    .unwrap()
+    .get_cairo_pie()
+    .unwrap();
+    let m = &mut pie.metadata;
+    let extra = m.ret_pc_segment.index + 1 + m.extra_segments.len() as isize;
+    m.extra_segments.push((extra, 3).into());
+    let sizes: Vec<_> = [
+        &m.program_segment,
+        &m.execution_segment,
+        &m.ret_fp_segment,
+        &m.ret_pc_segment,
+    ]
+    .into_iter()
+    .chain(m.builtin_segments.values())
+    .chain(&m.extra_segments)
+    .map(|s| (s.index as usize, s.size))
+    .collect();
+    // Unordered and duplicate cells are valid. Include the last offset in every nonempty segment.
+    let cells = &mut pie.memory.0;
+    cells.reverse();
+    for &(index, size) in &sizes {
+        if size != 0 {
+            cells.push(((index, size - 1), 0u32.into()));
+        }
+    }
+    cells.push(cells[0].clone());
+    assert_eq!(pie.run_validity_checks(), Ok(()));
+    for (segment, offset) in sizes
+        .into_iter()
+        .chain([(extra as usize + 1, 0), (usize::MAX, 0)])
+    {
+        pie.memory.0.push(((segment, offset), 0u32.into()));
+        assert_eq!(
+            pie.run_validity_checks(),
+            Err(CairoPieValidationError::InvalidAddress),
+            "segment {segment}, offset {offset}"
+        );
+        pie.memory.0.pop();
+    }
+    // Invalid metadata takes priority over an invalid cell, before building the index.
+    pie.metadata.extra_segments.last_mut().unwrap().index = isize::MAX;
+    pie.memory.0.push(((usize::MAX, 0), 0u32.into()));
+    assert_eq!(
+        pie.run_validity_checks(),
+        Err(CairoPieValidationError::InvalidExtraSegmentIndex)
+    );
 }

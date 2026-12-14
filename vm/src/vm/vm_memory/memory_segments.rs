@@ -210,7 +210,14 @@ impl MemorySegmentManager {
         &self,
         builtin_segment_indexes: HashSet<usize>,
     ) -> Result<usize, MemoryError> {
-        self.memory_holes_with(builtin_segment_indexes, |i| {
+        self.count_memory_holes(|i| builtin_segment_indexes.contains(&i))
+    }
+
+    pub(crate) fn count_memory_holes(
+        &self,
+        skip: impl Fn(usize) -> bool,
+    ) -> Result<usize, MemoryError> {
+        self.memory_holes_with(skip, |i| {
             self.memory
                 .get_amount_of_accessed_addresses_for_segment(i)
                 .unwrap_or_default()
@@ -219,23 +226,24 @@ impl MemorySegmentManager {
 
     pub(crate) fn pie_memory_and_holes(
         &self,
-        builtin_segment_indexes: HashSet<usize>,
+        builtin_segment_indexes: &[usize],
     ) -> Result<(CairoPieMemory, usize), MemoryError> {
         let mut accesses = Vec::with_capacity(self.num_segments());
         let memory = self.memory.pie_memory(|count| accesses.push(count));
-        let holes = self.memory_holes_with(builtin_segment_indexes, |i| accesses[i])?;
+        let holes =
+            self.memory_holes_with(|i| builtin_segment_indexes.contains(&i), |i| accesses[i])?;
         Ok((memory, holes))
     }
 
     fn memory_holes_with(
         &self,
-        builtin_segment_indexes: HashSet<usize>,
+        skip: impl Fn(usize) -> bool,
         count_accesses: impl Fn(usize) -> usize,
     ) -> Result<usize, MemoryError> {
         let mut memory_holes = 0;
         for i in 0..self.num_segments() {
             // Non-output builtins are treated as fully accessed.
-            if builtin_segment_indexes.contains(&i) {
+            if skip(i) {
                 continue;
             }
             let accessed_amount = if self.has_zero_segment() && i == self.zero_segment_index {
@@ -734,7 +742,7 @@ mod tests {
         segments.compute_effective_sizes();
         segments.segment_sizes.insert(zero, 5);
         let builtins = HashSet::from([1]);
-        let (memory, holes) = segments.pie_memory_and_holes(builtins.clone()).unwrap();
+        let (memory, holes) = segments.pie_memory_and_holes(&[1]).unwrap();
         assert_eq!(memory.0, expected);
         assert_eq!(holes, segments.get_memory_holes(builtins).unwrap());
         assert_eq!(holes, (4097 - 820) + (4097 - 1) + (5 - 3));
@@ -749,7 +757,7 @@ mod tests {
         for sizes in [None, Some(vec![0, 0]), Some(vec![1, 0])] {
             segments.segment_used_sizes = sizes;
             assert_eq!(
-                segments.pie_memory_and_holes(HashSet::new()).unwrap_err(),
+                segments.pie_memory_and_holes(&[]).unwrap_err(),
                 segments.get_memory_holes(HashSet::new()).unwrap_err()
             );
         }

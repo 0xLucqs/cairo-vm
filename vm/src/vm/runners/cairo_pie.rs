@@ -244,29 +244,23 @@ impl CairoPie {
     }
 
     fn run_memory_validity_checks(&self) -> Result<(), CairoPieValidationError> {
-        let mut segment_sizes = vec![
-            &self.metadata.program_segment,
-            &self.metadata.execution_segment,
-            &self.metadata.ret_fp_segment,
-            &self.metadata.ret_pc_segment,
-        ];
-        segment_sizes.extend(self.metadata.builtin_segments.values());
-        segment_sizes.extend(self.metadata.extra_segments.iter());
-        let segment_sizes: HashMap<isize, usize> =
-            HashMap::from_iter(segment_sizes.iter().map(|si| (si.index, si.size)));
-
-        let validate_addr = |addr: Relocatable| -> Result<(), CairoPieValidationError> {
-            if segment_sizes
-                .get(&addr.segment_index)
-                .is_none_or(|size| addr.offset >= *size)
-            {
+        // Metadata validation already established contiguous segment indices.
+        // Program order can differ from the builtin map's key order.
+        let m = &self.metadata;
+        let mut sizes = Vec::with_capacity(4 + m.program.builtins.len() + m.extra_segments.len());
+        sizes.extend([m.program_segment.size, m.execution_segment.size]);
+        sizes.extend(
+            m.program
+                .builtins
+                .iter()
+                .map(|name| m.builtin_segments[name].size),
+        );
+        sizes.extend([m.ret_fp_segment.size, m.ret_pc_segment.size]);
+        sizes.extend(m.extra_segments.iter().map(|segment| segment.size));
+        for &((segment, offset), _) in &self.memory.0 {
+            if sizes.get(segment).is_none_or(|&size| offset >= size) {
                 return Err(CairoPieValidationError::InvalidAddress);
             }
-            Ok(())
-        };
-
-        for ((si, so), _) in self.memory.0.iter() {
-            validate_addr((*si as isize, *so).into())?;
         }
         Ok(())
     }
