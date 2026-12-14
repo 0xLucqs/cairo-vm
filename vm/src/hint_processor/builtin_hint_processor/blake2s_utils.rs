@@ -18,8 +18,6 @@ use crate::{
     vm::{errors::hint_errors::HintError, vm_core::VirtualMachine},
 };
 
-use num_bigint::BigUint;
-use num_integer::Integer;
 use num_traits::ToPrimitive;
 
 use super::hint_utils::{get_integer_from_var_name, insert_value_into_ap};
@@ -245,6 +243,9 @@ pub fn blake2s_add_uint256_bigend(
     Ok(())
 }
 
+// The short encoding has 63 payload bits. The long encoding sets bit 255.
+const SHORT_LIMIT: [u64; 4] = [0, 0, 0, 1 << 63];
+
 /* Implements Hint:
 memory[ap] = (ids.end != ids.packed_values) and (memory[ids.packed_values] < 2**63)
 */
@@ -260,10 +261,7 @@ pub fn is_less_than_63_bits_and_not_end(
         insert_value_into_ap(vm, 0)?
     } else {
         let val = vm.get_integer(packed_values)?;
-        insert_value_into_ap(
-            vm,
-            (val.to_biguint() < (BigUint::from(1_u32) << 63)) as usize,
-        )?
+        insert_value_into_ap(vm, (val.to_be_digits() < SHORT_LIMIT) as usize)?
     }
     Ok(())
 }
@@ -291,32 +289,20 @@ pub fn blake2s_unpack_felts(
     let unpacked_u32s = get_ptr_from_var_name("unpacked_u32s", vm, ids_data, ap_tracking)?;
 
     let vals = vm.get_integer_range(packed_values, felt_to_usize(&packed_values_len)?)?;
-    let pow2_32 = BigUint::from(1_u32) << 32;
-    let pow2_63 = BigUint::from(1_u32) << 63;
-    let pow2_255 = BigUint::from(1_u32) << 255;
-
-    // Split value into either 2 or 8 32-bit limbs.
-    let out: Vec<MaybeRelocatable> = vals
-        .into_iter()
-        .map(|val| val.to_biguint())
-        .flat_map(|val| {
-            if val < pow2_63 {
-                let (high, low) = val.div_rem(&pow2_32);
-                vec![high, low]
-            } else {
-                let mut limbs = vec![BigUint::from(0_u32); 8];
-                let mut val: BigUint = val + &pow2_255;
-                for limb in limbs.iter_mut().rev() {
-                    let (q, r) = val.div_rem(&pow2_32);
-                    *limb = r;
-                    val = q;
-                }
-                limbs
-            }
-        })
-        .map(Felt252::from)
-        .map(MaybeRelocatable::from)
-        .collect();
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for val in vals {
+        let mut digits = val.to_be_digits();
+        let words = if digits < SHORT_LIMIT {
+            &digits[3..]
+        } else {
+            digits[0] |= 1 << 63;
+            &digits[..]
+        };
+        for &word in words {
+            out.push(((word >> 32) as u32).into());
+            out.push((word as u32).into());
+        }
+    }
 
     vm.load_data(unpacked_u32s, &out)
         .map_err(HintError::Memory)?;
@@ -762,6 +748,70 @@ mod tests {
             ((2, 8), 0x5678efab),
             ((2, 9), 0x1234abcd)
         ];
+    }
+
+    #[test]
+    fn unpack_matches_biguint_at_every_bit_boundary() {
+        use num_bigint::BigUint;
+
+        let mut inputs = vec![Felt252::ZERO, Felt252::MAX];
+        let mut power = Felt252::ONE;
+        for _ in 0..252 {
+            inputs.extend([power - Felt252::ONE, power, power + Felt252::ONE]);
+            power += power;
+        }
+        let mut vm = vm!();
+        vm.segments = segments![((1, 1), (1, 3)), ((1, 2), (2, 0))];
+        vm.segments.add();
+        vm.set_fp(3);
+        vm.insert_value((1, 0).into(), inputs.len()).unwrap();
+        let mut expected = Vec::new();
+        for (i, &input) in inputs.iter().enumerate() {
+            vm.insert_value((1, 3 + i).into(), input).unwrap();
+            let mut value = input.to_biguint();
+            let len = if value < BigUint::from(1u64 << 63) {
+                2
+            } else {
+                value += BigUint::from(1u32) << 255;
+                8
+            };
+            let mut limbs = value.to_u32_digits();
+            limbs.resize(len, 0);
+            expected.extend(limbs.into_iter().rev().map(Felt252::from));
+        }
+        let ids = ids_data!["packed_values_len", "packed_values", "unpacked_u32s"];
+        run_hint!(vm, ids, hint_code::BLAKE2S_UNPACK_FELTS).unwrap();
+        for (i, word) in expected.iter().enumerate() {
+            assert_eq!(
+                vm.get_integer((2, i).into()).unwrap().as_ref(),
+                word,
+                "word {i}"
+            );
+        }
+        assert!(vm.get_maybe(&relocatable!(2, expected.len())).is_none());
+    }
+
+    #[test]
+    fn unpack_reads_all_inputs_before_writing_in_reverse_order() {
+        let mut vm = vm!();
+        vm.segments = segments![
+            ((1, 0), 2),
+            ((1, 1), (1, 3)),
+            ((1, 2), (2, 0)),
+            ((1, 3), 5),
+            ((2, 0), 9),
+            ((2, 2), 8)
+        ];
+        vm.set_fp(3);
+        let ids = ids_data!["packed_values_len", "packed_values", "unpacked_u32s"];
+        assert_matches!(run_hint!(vm, ids.clone(), hint_code::BLAKE2S_UNPACK_FELTS),
+            Err(HintError::Memory(MemoryError::UnknownMemoryCell(addr))) if *addr == (1, 4).into());
+        assert!(vm.get_maybe(&relocatable!(2, 1)).is_none());
+        vm.insert_value((1, 4).into(), 6u32).unwrap();
+        assert_matches!(run_hint!(vm, ids, hint_code::BLAKE2S_UNPACK_FELTS),
+            Err(HintError::Memory(MemoryError::InconsistentMemory(err)))
+                if *err == ((2, 2).into(), 8u32.into(), 0u32.into()));
+        check_memory![vm.segments.memory, ((2, 3), 6)];
     }
 
     #[test]
