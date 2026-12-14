@@ -60,7 +60,7 @@ pub(super) struct FrameTransfer {
 impl FrameTransfer {
     pub(super) fn infer(plan: &Plan) -> Option<Self> {
         let (call, body) = plan.rows.split_last()?;
-        if !matches!(call.action, Action::Call(target) if target == plan.start) {
+        if !matches!(call.action, Action::Call(target) if target == plan.start.offset) {
             return None;
         }
         let width = plan.outputs;

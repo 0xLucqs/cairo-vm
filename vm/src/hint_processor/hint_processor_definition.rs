@@ -140,18 +140,17 @@ impl<'program> RunHints<'program> {
     }
 
     /// Returns the range in `datas` of the hints at `pc`.
-    pub(crate) fn range_for(&self, pc: Relocatable) -> Option<(usize, NonZeroUsize)> {
-        // Hints added at runtime (usually none) take precedence over the program's own at the same
-        // pc; the common lookup stays an array access.
-        if self.has_program_extensions || pc.segment_index != 0 {
+    #[inline]
+    pub(crate) fn range_for(&self, pc: Relocatable) -> HintRange {
+        if pc.segment_index != 0 {
+            return self.extra_ranges.get(&pc).copied();
+        }
+        if self.has_program_extensions {
             if let Some(range) = self.extra_ranges.get(&pc) {
                 return Some(*range);
             }
         }
-        if pc.segment_index == 0 {
-            return self.static_ranges.get(pc.offset).copied().flatten();
-        }
-        None
+        self.static_ranges.get(pc.offset).copied().flatten()
     }
 
     pub(crate) fn has_extensions(&self) -> bool {
@@ -165,6 +164,11 @@ impl<'program> RunHints<'program> {
 
     /// Adds the hints of an extension at their pcs.
     pub(crate) fn extend(&mut self, extension: HintExtension) {
+        if extension.is_empty() {
+            return;
+        }
+        self.extra_ranges.reserve(extension.len());
+        self.datas.reserve(extension.len());
         for (pc, hints) in extension {
             if let Ok(len) = NonZeroUsize::try_from(hints.len()) {
                 self.insert_range(pc, (self.datas.len(), len));
@@ -181,7 +185,7 @@ fn get_ids_data(
     reference_ids: &HashMap<String, usize>,
     references: &[HintReference],
 ) -> Result<HashMap<String, HintReference>, VirtualMachineError> {
-    let mut ids_data = HashMap::<String, HintReference>::new();
+    let mut ids_data = HashMap::with_capacity(reference_ids.len());
     for (path, ref_id) in reference_ids {
         let name = path
             .rsplit('.')

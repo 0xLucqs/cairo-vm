@@ -2,8 +2,6 @@
 //! block entry, including dummy operands. Intermediate stack writes name registers directly.
 //! Only a fully evaluated block commits; an unsupported value re-enters normal execution.
 
-use std::collections::HashMap;
-
 use super::{CachedInstruction, ExecutionKind, VirtualMachine};
 use crate::{
     hint_processor::hint_processor_definition::RunHints,
@@ -30,6 +28,11 @@ const MAX_FRAME_ENTRIES: usize = 128;
 // Large or sparsely populated program segments still have a bounded cache.
 // Each address bucket holds only a one-based index. Plans exist for visited entries.
 const MAX_PLAN_BUCKETS: usize = 1 << 14;
+const SEGMENT_STRIDE: usize = 0x9e37;
+const UNUSED_PC: Relocatable = Relocatable {
+    segment_index: 0,
+    offset: usize::MAX,
+};
 const _: () = assert!(MAX_PLAN_BUCKETS <= u16::MAX as usize);
 const MAX_ROWS: usize = 12;
 const MAX_INPUTS: usize = 3 * MAX_ROWS;
@@ -74,7 +77,7 @@ struct Row {
 
 #[derive(Default)]
 struct Plan {
-    start: usize,
+    start: Relocatable,
     end: usize,
     outputs: usize,
     frame_delta: Option<u8>,
@@ -202,12 +205,13 @@ impl Plan {
         start: usize,
         frame_entries: &[usize],
     ) {
-        self.start = start;
+        let segment = vm.run_context.pc.segment_index;
+        self.start = (segment, start).into();
         self.known_entries = frame_entries.len();
-        self.end = self.start;
+        self.end = start;
         self.outputs = 0;
         self.frame_delta = None;
-        self.max_pc = self.start;
+        self.max_pc = start;
         self.code_recorded = false;
         self.frame = None;
         self.needs_plain_stack = false;
@@ -218,14 +222,13 @@ impl Plan {
         {
             return;
         }
-        let segment = vm.run_context.pc.segment_index;
         let code = &vm.segments.memory.data[segment as usize];
-        let mut pc = self.start;
+        let mut pc = start;
         while self.rows.len() < MAX_ROWS {
             let address = (segment, pc).into();
             if stop == address
                 || hints.range_for(address).is_some()
-                || (pc != self.start && frame_entries.contains(&pc))
+                || (pc != start && frame_entries.contains(&pc))
             {
                 break;
             }
@@ -269,7 +272,7 @@ impl Plan {
             self.end = pc + i.size();
             pc = match action {
                 Action::Call(target) => {
-                    if segment == 0 && target == self.start && self.frame_delta.is_none() {
+                    if segment == 0 && target == start && self.frame_delta.is_none() {
                         self.frame = induction::FrameTransfer::infer(self);
                     }
                     self.frame_delta = Some(self.outputs as u8);
@@ -465,23 +468,17 @@ fn add(a: MemoryCell, b: MemoryCell) -> Option<MemoryCell> {
     }
 }
 
+/// Direct-mapped slots hold only visited entries. A slot collision evicts a plan,
+/// never a Cairo instruction. Callers must check the full start address.
 #[derive(Default)]
-pub(crate) struct BlockEngine {
-    #[cfg(test)]
-    contract_hits: usize,
-    contracts: HashMap<Relocatable, Plan>,
-    hint_count: usize,
+struct PlanCache {
     by_pc: Vec<u16>,
     slots: Vec<Plan>,
-    frame_entries: Vec<usize>,
-    array_loops: Vec<array_loop::ArrayLoop>,
-    tapes: Vec<straightline::Tape>,
-    scratch: Scratch,
 }
 
-impl BlockEngine {
+impl PlanCache {
     #[inline]
-    fn plan_index(&mut self, pc: usize, code_len: usize) -> Option<usize> {
+    fn index(&mut self, pc: usize, code_len: usize) -> Option<usize> {
         if self.by_pc.is_empty() {
             let buckets = code_len.min(MAX_PLAN_BUCKETS).next_power_of_two();
             self.by_pc.try_reserve_exact(buckets).ok()?;
@@ -495,13 +492,35 @@ impl BlockEngine {
         let slot = self.slots.len();
         self.slots.try_reserve(1).ok()?;
         self.slots.push(Plan {
-            start: usize::MAX,
+            start: UNUSED_PC,
             ..Default::default()
         });
         self.by_pc[bucket] = (slot + 1) as u16;
         Some(slot)
     }
 
+    fn contract(&mut self, pc: Relocatable) -> Option<&mut Plan> {
+        // Spread the same entry offset in different contract segments across slots.
+        let key = pc.offset ^ (pc.segment_index as usize).wrapping_mul(SEGMENT_STRIDE);
+        let slot = self.index(key, MAX_PLAN_BUCKETS)?;
+        Some(&mut self.slots[slot])
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BlockEngine {
+    program: PlanCache,
+    contracts: PlanCache,
+    #[cfg(test)]
+    contract_hits: usize,
+    hint_count: usize,
+    frame_entries: Vec<usize>,
+    array_loops: Vec<array_loop::ArrayLoop>,
+    tapes: Vec<straightline::Tape>,
+    scratch: Scratch,
+}
+
+impl BlockEngine {
     /// Discover recursive entries before selecting the executable plans for this PC.
     #[cold]
     #[inline(never)]
@@ -513,7 +532,7 @@ impl BlockEngine {
         hints: &RunHints<'_>,
     ) {
         let pc = vm.run_context.pc.offset;
-        let plan = &mut self.slots[slot];
+        let plan = &mut self.program.slots[slot];
         plan.compile_at(vm, stop, hints, pc, &self.frame_entries);
         // A trace or stack growth boundary may have shifted dispatch to an
         // instruction inside a recursion. Stop its caller at a proven header.
@@ -536,7 +555,7 @@ impl BlockEngine {
                     row.pc,
                 ) {
                 true
-            } else if target == plan.start {
+            } else if target == plan.start.offset {
                 plan.frame.is_some()
             } else if plan.rows.iter().any(|r| r.pc == target)
                 && plan
@@ -572,7 +591,8 @@ impl BlockEngine {
         max_steps: usize,
     ) -> Option<()> {
         let pc = vm.run_context.pc;
-        if let Some(plan) = self.contracts.get_mut(&pc) {
+        let plan = self.contracts.contract(pc)?;
+        if plan.start == pc {
             let result = plan.execute(vm, &mut self.scratch, stack_builtin, max_steps);
             #[cfg(test)]
             if result.is_some() {
@@ -580,35 +600,25 @@ impl BlockEngine {
             }
             return result;
         }
-        if self.contracts.len() >= MAX_PLAN_BUCKETS {
-            return None;
-        }
-        vm.segments
-            .memory
-            .data
-            .get(pc.segment_index as usize)?
-            .get(pc.offset)?;
-        self.contracts.try_reserve(1).ok()?;
-        let mut plan = Plan::default();
+        let segment = pc.segment_index as usize;
+        vm.segments.memory.data.get(segment)?.get(pc.offset)?;
         plan.compile_at(vm, stop, hints, pc.offset, &[]);
         let result = plan.execute(vm, &mut self.scratch, stack_builtin, max_steps);
-        // SNOS can delete unaccessed bytecode. A declined plan is safe to keep
-        // only if earlier steps already protected all of its instruction words.
-        let code = &vm.segments.memory.data[pc.segment_index as usize];
+        // SNOS may delete unaccessed bytecode. Retain a declined plan only if
+        // earlier steps already protected every instruction word.
         if !plan.code_recorded && !plan.rows.is_empty() {
+            let code = &vm.segments.memory.data[segment];
             if !code[pc.offset].is_accessed() {
-                return None;
-            }
-            if plan.rows.iter().any(|row| {
+                plan.start = UNUSED_PC;
+            } else if plan.rows.iter().any(|row| {
                 code[row.pc..row.pc + usize::from(row.words)]
                     .iter()
                     .any(|word| !word.is_accessed())
             }) {
-                // Remember a repeated fallback without retaining speculative bytecode.
-                plan = Plan::default();
+                // A cached empty plan means interpret this instruction.
+                plan.rows.clear();
             }
         }
-        self.contracts.insert(pc, plan);
         result
     }
 
@@ -631,12 +641,12 @@ impl BlockEngine {
         if pc >= code_len {
             return None;
         }
-        let slot = self.plan_index(pc, code_len)?;
-        let plan = &self.slots[slot];
-        if plan.start != pc || plan.known_entries != self.frame_entries.len() {
+        let slot = self.program.index(pc, code_len)?;
+        let plan = &self.program.slots[slot];
+        if plan.start.offset != pc || plan.known_entries != self.frame_entries.len() {
             self.compile_entry(slot, vm, stop, hints);
         }
-        let plan = &mut self.slots[slot];
+        let plan = &mut self.program.slots[slot];
         if let Some(index) = plan.array_index {
             if self.array_loops[index]
                 .run(vm, stack_builtin, max_steps)
@@ -737,6 +747,7 @@ mod tests {
     use super::*;
     use crate::types::relocatable::MaybeRelocatable;
     use crate::vm::vm_core::{assert_same_state, VirtualMachineConfig};
+    use std::collections::HashMap;
     use std::num::NonZeroUsize;
 
     const COPY: u64 = 0x48127fff7fff8000;
@@ -781,7 +792,8 @@ mod tests {
                 assert!(engine.run(&mut fast, stop, &hints).unwrap());
                 scalar_steps(&mut reference, 6);
                 assert_same_state(&fast, &reference);
-                let plan = &engine.contracts[&entry];
+                let plan = engine.contracts.contract(entry).unwrap();
+                assert_eq!(plan.start, entry);
                 assert!(plan.code_recorded);
                 assert_eq!(plan.rows.len(), 4);
                 assert_eq!(engine.contract_hits, 3 * call);
@@ -790,7 +802,34 @@ mod tests {
                     (2, 6).into()
                 );
             }
-            assert_eq!(engine.contracts.len(), 3);
+            assert_eq!(engine.contracts.slots.len(), 3);
+        }
+    }
+
+    #[test]
+    fn contract_collisions_recompile_for_the_exact_segment_and_offset() {
+        let hints = RunHints::new(Vec::new(), &[]);
+        let mut engine = BlockEngine::default();
+        let other_segment = 2 + MAX_PLAN_BUCKETS as isize;
+        let mut fast = contract_vm(&[COPY], true);
+        let mut reference = contract_vm(&[COPY], true);
+        for vm in [&mut fast, &mut reference] {
+            for _ in 3..=other_segment {
+                vm.add_memory_segment();
+            }
+            vm.insert_value((other_segment, 0).into(), ADD).unwrap();
+            vm.insert_value((2, MAX_PLAN_BUCKETS).into(), MUL).unwrap();
+        }
+        for (segment, offset) in [(2, 0), (other_segment, 0), (2, MAX_PLAN_BUCKETS), (2, 0)] {
+            let pc = (segment, offset).into();
+            fast.set_pc(pc);
+            reference.set_pc(pc);
+            assert!(engine
+                .run(&mut fast, (segment, offset + 1).into(), &hints)
+                .unwrap());
+            scalar_steps(&mut reference, 1);
+            assert_same_state(&fast, &reference);
+            assert_eq!(engine.contracts.slots.len(), 1);
         }
     }
 
@@ -892,29 +931,29 @@ mod tests {
 
     #[test]
     fn distant_hot_entries_keep_distinct_compiled_plans() {
-        let mut engine = BlockEngine::default();
+        let mut cache = PlanCache::default();
         let words = 1401;
         let pcs = [0, 128, 256, 512, 1400];
         for pc in pcs {
-            let index = engine.plan_index(pc, words).unwrap();
-            assert_eq!(engine.slots[index].start, usize::MAX);
-            engine.slots[index].start = pc;
+            let index = cache.index(pc, words).unwrap();
+            assert_eq!(cache.slots[index].start.offset, usize::MAX);
+            cache.slots[index].start.offset = pc;
         }
         for pc in pcs.into_iter().rev() {
-            let index = engine.plan_index(pc, words).unwrap();
-            assert_eq!(engine.slots[index].start, pc);
+            let index = cache.index(pc, words).unwrap();
+            assert_eq!(cache.slots[index].start.offset, pc);
         }
-        assert_eq!(engine.slots.len(), pcs.len());
+        assert_eq!(cache.slots.len(), pcs.len());
     }
 
     #[test]
     fn sparse_program_offsets_share_a_bounded_index() {
-        let mut engine = BlockEngine::default();
-        let first = engine.plan_index(1, usize::MAX).unwrap();
-        let colliding = engine.plan_index(1 + MAX_PLAN_BUCKETS, usize::MAX).unwrap();
+        let mut cache = PlanCache::default();
+        let first = cache.index(1, usize::MAX).unwrap();
+        let colliding = cache.index(1 + MAX_PLAN_BUCKETS, usize::MAX).unwrap();
         assert_eq!(first, colliding);
-        assert_eq!(engine.slots.len(), 1);
-        assert_eq!(engine.by_pc.len(), MAX_PLAN_BUCKETS);
+        assert_eq!(cache.slots.len(), 1);
+        assert_eq!(cache.by_pc.len(), MAX_PLAN_BUCKETS);
     }
 
     pub(super) fn vm(
@@ -1268,9 +1307,9 @@ mod tests {
                 assert!(engine.run(&mut fast, (0, target).into(), &hints).unwrap());
                 generic_until(&mut reference, target, &hints).unwrap();
                 assert_same_state(&fast, &reference);
-                assert!(engine.slots[0].code_recorded);
+                assert!(engine.program.slots[0].code_recorded);
                 if target >= 5 {
-                    let plan = &engine.slots[0];
+                    let plan = &engine.program.slots[0];
                     assert!(plan.rows.len() >= 4);
                     assert_eq!(plan.outputs, 5);
                     assert!(matches!(plan.rows[3].action, Action::Call(6)));
@@ -1377,7 +1416,7 @@ mod tests {
             assert!(engine.run(&mut fast, (0, 9).into(), &hints).unwrap());
             generic_until(&mut reference, 9, &hints).unwrap();
             assert_same_state(&fast, &reference);
-            let plan = &engine.slots[0];
+            let plan = &engine.program.slots[0];
             assert!(plan.code_recorded);
             assert!(matches!(plan.rows[2].action, Action::Copy(reg) if reg == OUTPUT_BASE + 3));
             assert_eq!(fast.get_relocatable((1, 5).into()).unwrap(), (0, 6).into());
@@ -1404,7 +1443,7 @@ mod tests {
             assert!(engine.run(&mut fast, (0, 2).into(), &hints).unwrap());
             generic_until(&mut reference, 2, &hints).unwrap();
             assert_same_state(&fast, &reference);
-            assert!(!engine.slots[0].code_recorded);
+            assert!(!engine.program.slots[0].code_recorded);
             assert_eq!(fast.get_fp(), (1, 17).into());
             assert_eq!(fast.current_step, 2);
         }
