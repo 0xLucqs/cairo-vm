@@ -2,6 +2,8 @@
 //! block entry, including dummy operands. Intermediate stack writes name registers directly.
 //! Only a fully evaluated block commits; an unsupported value re-enters normal execution.
 
+use std::collections::HashMap;
+
 use super::{CachedInstruction, ExecutionKind, VirtualMachine};
 use crate::{
     hint_processor::hint_processor_definition::RunHints,
@@ -10,7 +12,10 @@ use crate::{
         instruction::{ApUpdate, Op1Addr, Opcode, OpcodeExtension, PcUpdate, Register, Res},
         relocatable::Relocatable,
     },
-    vm::{errors::vm_errors::VirtualMachineError, vm_memory::memory::MemoryCell},
+    vm::{
+        errors::vm_errors::VirtualMachineError, trace::trace_entry::TraceEntry,
+        vm_memory::memory::MemoryCell,
+    },
     Felt252,
 };
 
@@ -213,16 +218,27 @@ impl Plan {
         {
             return;
         }
-        let code = &vm.segments.memory.data[0];
+        let segment = vm.run_context.pc.segment_index;
+        let code = &vm.segments.memory.data[segment as usize];
         let mut pc = self.start;
         while self.rows.len() < MAX_ROWS {
-            if stop == (0, pc).into()
-                || hints.range_for((0, pc).into()).is_some()
+            let address = (segment, pc).into();
+            if stop == address
+                || hints.range_for(address).is_some()
                 || (pc != self.start && frame_entries.contains(&pc))
             {
                 break;
             }
-            let Some(i) = vm.instruction_cache.get(pc).copied().flatten() else {
+            // Contract bytecode lives outside the program decoder cache. A speculative
+            // decode failure ends the plan. Only the interpreter reports errors at a live PC.
+            let decoded = if segment == 0 {
+                vm.instruction_cache.get(pc).copied().flatten()
+            } else {
+                code.get(pc)
+                    .and_then(|_| vm.decode_instruction_at(address).ok())
+                    .map(CachedInstruction::new)
+            };
+            let Some(i) = decoded else {
                 break;
             };
             // A public caller can replace program memory after warming the decoder.
@@ -253,12 +269,15 @@ impl Plan {
             self.end = pc + i.size();
             pc = match action {
                 Action::Call(target) => {
-                    if target == self.start && self.frame_delta.is_none() {
+                    if segment == 0 && target == self.start && self.frame_delta.is_none() {
                         self.frame = induction::FrameTransfer::infer(self);
                     }
                     self.frame_delta = Some(self.outputs as u8);
                     target
                 }
+                // Unlike the program cache, contract decoding can see untaken paths.
+                // End at a branch instead of speculating on which path will execute.
+                Action::Jnz { .. } if segment != 0 => break,
                 Action::Jnz { target, .. } | Action::Jump(target) => target,
                 Action::Return { .. } => break,
                 _ => self.end,
@@ -298,7 +317,11 @@ impl Plan {
                 return None;
             }
         }
-        let (code, stack) = vm.segments.memory.program_and_unvalidated_stack()?;
+        let segment = vm.run_context.pc.segment_index;
+        let (code, stack) = vm
+            .segments
+            .memory
+            .code_and_unvalidated_stack(segment as usize)?;
         if self.outputs != 0 && (stack.len() != ap || stack.capacity() - stack.len() < self.outputs)
         {
             return None;
@@ -323,7 +346,7 @@ impl Plan {
             };
             scratch.registers[reg] = cell.local_value()?;
         }
-        let mut next_pc: Relocatable = (0, self.end).into();
+        let mut next_pc: Relocatable = (segment, self.end).into();
         let mut next_fp = fp;
         for (index, row) in self.rows.iter().enumerate() {
             let last = index + 1 == self.rows.len();
@@ -340,11 +363,11 @@ impl Plan {
                 }
                 Action::Call(target) => {
                     if last {
-                        next_pc = (0, target).into();
+                        next_pc = (segment, target).into();
                     }
                     let caller_fp = next_fp;
                     next_fp = ap + usize::from(row.ap_delta) + 2;
-                    scratch.registers[dst + 1] = MemoryCell::new((0, row.pc + 2).into());
+                    scratch.registers[dst + 1] = MemoryCell::new((segment, row.pc + 2).into());
                     MemoryCell::new((1, caller_fp).into())
                 }
                 Action::Return { fp, pc } => {
@@ -359,7 +382,7 @@ impl Plan {
                         target
                     };
                     if last {
-                        next_pc = (0, actual).into();
+                        next_pc = (segment, actual).into();
                     } else if actual != target {
                         return None;
                     }
@@ -367,7 +390,7 @@ impl Plan {
                 }
                 Action::Jump(target) => {
                     if last {
-                        next_pc = (0, target).into();
+                        next_pc = (segment, target).into();
                     }
                     continue;
                 }
@@ -394,13 +417,24 @@ impl Plan {
             self.code_recorded = true;
         }
         if let Some(trace) = &mut vm.trace {
-            trace.push_program_rows_in_capacity(self.rows.iter().map(|row| {
+            let rows = self.rows.iter().map(|row| {
                 (
                     row.pc as u32,
                     (ap + usize::from(row.ap_delta)) as u32,
                     row.fp_delta.map_or(fp, |delta| ap + usize::from(delta)) as u32,
                 )
-            }));
+            });
+            if segment == 0 {
+                trace.push_program_rows_in_capacity(rows);
+            } else {
+                for (pc, ap, fp) in rows {
+                    trace.push(TraceEntry {
+                        pc: (segment, pc as usize).into(),
+                        ap: ap as usize,
+                        fp: fp as usize,
+                    });
+                }
+            }
         }
         vm.run_context.pc = next_pc;
         vm.run_context.fp = next_fp;
@@ -433,6 +467,10 @@ fn add(a: MemoryCell, b: MemoryCell) -> Option<MemoryCell> {
 
 #[derive(Default)]
 pub(crate) struct BlockEngine {
+    #[cfg(test)]
+    contract_hits: usize,
+    contracts: HashMap<Relocatable, Plan>,
+    hint_count: usize,
     by_pc: Vec<u16>,
     slots: Vec<Plan>,
     frame_entries: Vec<usize>,
@@ -525,6 +563,55 @@ impl BlockEngine {
         plan.array_index = self.array_loops.iter().position(|p| p.entry() == pc);
     }
 
+    fn execute_contract(
+        &mut self,
+        vm: &mut VirtualMachine,
+        stop: Relocatable,
+        hints: &RunHints<'_>,
+        stack_builtin: bool,
+        max_steps: usize,
+    ) -> Option<()> {
+        let pc = vm.run_context.pc;
+        if let Some(plan) = self.contracts.get_mut(&pc) {
+            let result = plan.execute(vm, &mut self.scratch, stack_builtin, max_steps);
+            #[cfg(test)]
+            if result.is_some() {
+                self.contract_hits += 1;
+            }
+            return result;
+        }
+        if self.contracts.len() >= MAX_PLAN_BUCKETS {
+            return None;
+        }
+        vm.segments
+            .memory
+            .data
+            .get(pc.segment_index as usize)?
+            .get(pc.offset)?;
+        self.contracts.try_reserve(1).ok()?;
+        let mut plan = Plan::default();
+        plan.compile_at(vm, stop, hints, pc.offset, &[]);
+        let result = plan.execute(vm, &mut self.scratch, stack_builtin, max_steps);
+        // SNOS can delete unaccessed bytecode. A declined plan is safe to keep
+        // only if earlier steps already protected all of its instruction words.
+        let code = &vm.segments.memory.data[pc.segment_index as usize];
+        if !plan.code_recorded && !plan.rows.is_empty() {
+            if !code[pc.offset].is_accessed() {
+                return None;
+            }
+            if plan.rows.iter().any(|row| {
+                code[row.pc..row.pc + usize::from(row.words)]
+                    .iter()
+                    .any(|word| !word.is_accessed())
+            }) {
+                // Remember a repeated fallback without retaining speculative bytecode.
+                plan = Plan::default();
+            }
+        }
+        self.contracts.insert(pc, plan);
+        result
+    }
+
     // Keep the steady dispatch frame alive across consecutive cached entries.
     #[inline(always)]
     fn execute_at(
@@ -535,6 +622,9 @@ impl BlockEngine {
         stack_builtin: bool,
         max_steps: usize,
     ) -> Option<()> {
+        if vm.run_context.pc.segment_index != 0 {
+            return self.execute_contract(vm, stop, hints, stack_builtin, max_steps);
+        }
         let pc = vm.run_context.pc.offset;
         vm.instruction_cache.get(pc)?.as_ref()?;
         let code_len = vm.segments.memory.data.first()?.len();
@@ -591,15 +681,26 @@ impl BlockEngine {
         hints: &RunHints<'_>,
         mut remaining: Option<&mut usize>,
     ) -> Result<bool, VirtualMachineError> {
-        if vm.skip_instruction_execution || !hints.extra_ranges.is_empty() {
+        if vm.skip_instruction_execution {
             return Ok(false);
         }
         #[cfg(feature = "test_utils")]
         if vm.hooks.is_some() {
             return Ok(false);
         }
-        let can_run =
-            |pc: Relocatable| pc.segment_index == 0 && pc != stop && hints.range_for(pc).is_none();
+        // Each nonempty extension appends data, even when replacing an existing
+        // hint. A newly installed hint can split any previously compiled plan.
+        if hints.has_extensions() && self.hint_count != hints.datas.len() {
+            *self = Self {
+                hint_count: hints.datas.len(),
+                ..Self::default()
+            };
+        }
+        let can_run = |pc: Relocatable| {
+            (pc.segment_index == 0 || pc.segment_index > 1)
+                && pc != stop
+                && hints.range_for(pc).is_none()
+        };
         if !can_run(vm.run_context.pc) {
             return Ok(false);
         }
@@ -646,6 +747,148 @@ mod tests {
     const RET: u64 = 0x208b7fff7fff7ffe;
     const JNZ: u64 = 0x20780017fff7fff;
     const JUMP: u64 = 0x10780017fff7fff;
+
+    fn contract_vm(words: &[u64], trace: bool) -> VirtualMachine {
+        let mut machine = vm(&[], &[2u32.into(), 7u32.into()], trace);
+        for (offset, &word) in words.iter().enumerate() {
+            machine.insert_value((2, offset).into(), word).unwrap();
+        }
+        machine.set_pc((2, 0).into());
+        machine
+    }
+
+    fn scalar_steps(vm: &mut VirtualMachine, count: usize) {
+        for _ in 0..count {
+            let instruction = vm.decode_current_instruction().unwrap();
+            vm.run_instruction(&instruction).unwrap();
+        }
+    }
+
+    #[test]
+    fn contract_cache_reuses_nested_calls_with_segment_qualified_links_and_trace() {
+        let words = [CALL, 4, JUMP, 7, CALL, 3, RET, COPY, RET];
+        let entry = (2, 0).into();
+        let stop = (2, 9).into();
+        let mut hints = RunHints::new(Vec::new(), &[]);
+        hints.extend(HashMap::from([((3, 0).into(), vec![crate::any_box!(())])]));
+        for trace in [false, true] {
+            let mut fast = contract_vm(&words, trace);
+            let mut reference = contract_vm(&words, trace);
+            let mut engine = BlockEngine::default();
+            for call in 0..2 {
+                fast.set_pc(entry);
+                reference.set_pc(entry);
+                assert!(engine.run(&mut fast, stop, &hints).unwrap());
+                scalar_steps(&mut reference, 6);
+                assert_same_state(&fast, &reference);
+                let plan = &engine.contracts[&entry];
+                assert!(plan.code_recorded);
+                assert_eq!(plan.rows.len(), 4);
+                assert_eq!(engine.contract_hits, 3 * call);
+                assert_eq!(
+                    fast.get_relocatable((1, 5 + 5 * call).into()).unwrap(),
+                    (2, 6).into()
+                );
+            }
+            assert_eq!(engine.contracts.len(), 3);
+        }
+    }
+
+    #[test]
+    fn adding_a_hint_splits_warm_contract_and_program_plans() {
+        for segment in [0, 2] {
+            let mut hints = RunHints::new(Vec::new(), &[]);
+            let mut engine = BlockEngine::default();
+            let make = || {
+                if segment == 0 {
+                    vm(&[(COPY, None); 3], &[7u32.into()], true)
+                } else {
+                    contract_vm(&[COPY; 3], true)
+                }
+            };
+            let (mut fast, mut reference) = (make(), make());
+            let stop = (segment, 3).into();
+            for count in [3, 2, 1] {
+                if count < 3 {
+                    hints.extend(HashMap::from([(
+                        (segment, count).into(),
+                        vec![crate::any_box!(())],
+                    )]));
+                }
+                fast.set_pc((segment, 0).into());
+                reference.set_pc((segment, 0).into());
+                assert!(engine.run(&mut fast, stop, &hints).unwrap());
+                scalar_steps(&mut reference, count);
+                assert_same_state(&fast, &reference);
+                assert!(!engine.run(&mut fast, stop, &hints).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn contract_fallback_does_not_pin_unaccessed_bytecode() {
+        let mut machine = contract_vm(&[COPY, COPY], true);
+        let mut engine = BlockEngine::default();
+        let hints = RunHints::new(Vec::new(), &[]);
+        let stop = (2, 2).into();
+        for _ in 0..2 {
+            machine.set_pc((2, 0).into());
+            engine
+                .run_with_budget(&mut machine, stop, &hints, &mut 1)
+                .unwrap();
+        }
+        let second = (2, 1).into();
+        machine.delete_unaccessed(second).unwrap();
+        machine.insert_value(second, 0x8000_8000_8000_u64).unwrap();
+        machine.set_pc((2, 0).into());
+        let error = engine.run(&mut machine, stop, &hints).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unsupported generic instruction at pc 2:1: 0x800080008000"
+        );
+        assert_eq!(machine.get_pc(), second);
+        assert_eq!(machine.current_step, 3);
+    }
+
+    #[test]
+    fn warm_contract_stops_at_each_budget_and_reports_only_executed_errors() {
+        let words = [ADD, COPY, MUL, 0x8000_8000_8000];
+        let hints = RunHints::new(Vec::new(), &[]);
+        let stop = (2, 4).into();
+        for budget in 0..=4 {
+            let mut engine = BlockEngine::default();
+            let mut fast = contract_vm(&words, true);
+            let mut reference = contract_vm(&words, true);
+            engine
+                .run_with_budget(&mut fast, stop, &hints, &mut 3)
+                .unwrap();
+            scalar_steps(&mut reference, 3);
+            fast.set_pc((2, 0).into());
+            reference.set_pc((2, 0).into());
+            let mut remaining = budget;
+            let result = engine.run_with_budget(&mut fast, stop, &hints, &mut remaining);
+            scalar_steps(&mut reference, budget.min(3));
+            if budget > 3 {
+                let error = result.unwrap_err();
+                assert!(matches!(error, VirtualMachineError::GenericInstruction(_)));
+                assert_eq!(
+                    error.to_string(),
+                    reference
+                        .decode_current_instruction()
+                        .unwrap_err()
+                        .to_string()
+                );
+                assert_eq!(
+                    error.to_string(),
+                    "Unsupported generic instruction at pc 2:3: 0x800080008000"
+                );
+            } else {
+                assert_eq!(result.unwrap(), budget > 0);
+            }
+            assert_eq!(remaining, budget.saturating_sub(3));
+            assert_same_state(&fast, &reference);
+        }
+    }
 
     #[test]
     fn distant_hot_entries_keep_distinct_compiled_plans() {

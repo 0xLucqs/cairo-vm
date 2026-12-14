@@ -623,18 +623,19 @@ impl VirtualMachine {
     }
 
     fn decode_current_instruction(&self) -> Result<Instruction, VirtualMachineError> {
+        self.decode_instruction_at(self.run_context.pc)
+    }
+
+    fn decode_instruction_at(&self, pc: Relocatable) -> Result<Instruction, VirtualMachineError> {
         let encoded_instruction = self
             .segments
             .memory
-            .get_integer(self.run_context.pc)?
+            .get_integer(pc)?
             .to_u128()
             .ok_or(VirtualMachineError::InvalidInstructionEncoding)?;
         let instruction = decode_instruction(encoded_instruction)?;
         classify_instruction(&instruction).ok_or_else(|| {
-            VirtualMachineError::GenericInstruction(Box::new((
-                self.run_context.pc,
-                encoded_instruction,
-            )))
+            VirtualMachineError::GenericInstruction(Box::new((pc, encoded_instruction)))
         })?;
         Ok(instruction)
     }

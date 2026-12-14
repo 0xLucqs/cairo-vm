@@ -91,7 +91,9 @@ pub struct RunHints<'program> {
     pub(crate) static_ranges: &'program [HintRange],
     /// The ranges of hints added at runtime, by pc. For a pc that also has static hints (in
     /// `static_ranges`), these take precedence and the static ones do not run.
-    pub(crate) extra_ranges: HashMap<Relocatable, (usize, NonZeroUsize)>,
+    extra_ranges: HashMap<Relocatable, (usize, NonZeroUsize)>,
+    // SNOS loads contract hints into other segments. Keep OS lookups indexed.
+    has_program_extensions: bool,
 }
 
 impl<'program> RunHints<'program> {
@@ -100,6 +102,7 @@ impl<'program> RunHints<'program> {
             datas,
             static_ranges,
             extra_ranges: HashMap::new(),
+            has_program_extensions: false,
         }
     }
 
@@ -140,7 +143,7 @@ impl<'program> RunHints<'program> {
     pub(crate) fn range_for(&self, pc: Relocatable) -> Option<(usize, NonZeroUsize)> {
         // Hints added at runtime (usually none) take precedence over the program's own at the same
         // pc; the common lookup stays an array access.
-        if !self.extra_ranges.is_empty() {
+        if self.has_program_extensions || pc.segment_index != 0 {
             if let Some(range) = self.extra_ranges.get(&pc) {
                 return Some(*range);
             }
@@ -151,11 +154,20 @@ impl<'program> RunHints<'program> {
         None
     }
 
+    pub(crate) fn has_extensions(&self) -> bool {
+        !self.extra_ranges.is_empty()
+    }
+
+    pub(crate) fn insert_range(&mut self, pc: Relocatable, range: (usize, NonZeroUsize)) {
+        self.has_program_extensions |= pc.segment_index == 0;
+        self.extra_ranges.insert(pc, range);
+    }
+
     /// Adds the hints of an extension at their pcs.
     pub(crate) fn extend(&mut self, extension: HintExtension) {
         for (pc, hints) in extension {
             if let Ok(len) = NonZeroUsize::try_from(hints.len()) {
-                self.extra_ranges.insert(pc, (self.datas.len(), len));
+                self.insert_range(pc, (self.datas.len(), len));
                 self.datas.extend(hints);
             }
         }

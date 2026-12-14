@@ -250,13 +250,19 @@ impl Memory {
     pub(crate) fn program_and_unvalidated_stack(
         &mut self,
     ) -> Option<(&mut [MemoryCell], &mut Vec<MemoryCell>)> {
+        self.code_and_unvalidated_stack(0)
+    }
+
+    #[inline]
+    pub(crate) fn code_and_unvalidated_stack(
+        &mut self,
+        segment: usize,
+    ) -> Option<(&mut [MemoryCell], &mut Vec<MemoryCell>)> {
         if self.has_validation_rule(1) {
             return None;
         }
-        let [program, stack, ..] = self.data.as_mut_slice() else {
-            return None;
-        };
-        Some((program, stack))
+        let [code, stack] = self.data.get_disjoint_mut([segment, 1]).ok()?;
+        Some((code, stack))
     }
 
     // Dense execution stacks grow throughout a run. At a capacity boundary, leave room for

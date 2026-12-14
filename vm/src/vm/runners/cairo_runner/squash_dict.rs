@@ -98,7 +98,7 @@ impl SquashLoops {
         if self.0.is_empty()
             || vm.get_pc().segment_index != 0
             || !self.0.contains(&vm.get_pc().offset)
-            || !hints.extra_ranges.is_empty()
+            || hints.has_extensions()
         {
             return false;
         }
@@ -229,21 +229,19 @@ mod tests {
         }
         let one = NonZeroUsize::new(1).unwrap();
         let (tail, _) = hints.range_for((0, entry + CONTINUE_PC).into()).unwrap();
-        hints
-            .extra_ranges
-            .insert((0, entry + 1).into(), (tail, one));
+        hints.insert_range((0, entry + 1).into(), (tail, one));
         assert!(SquashLoops::recognize(&runner.vm, &hints, stop)
             .0
             .is_empty());
-        hints.extra_ranges.clear();
-        hints.extra_ranges.insert(
+        hints = self::hints(&runner, &program);
+        hints.insert_range(
             (0, entry + CONTINUE_PC).into(),
             (tail, NonZeroUsize::new(2).unwrap()),
         );
         assert!(SquashLoops::recognize(&runner.vm, &hints, stop)
             .0
             .is_empty());
-        hints.extra_ranges.clear();
+        hints = self::hints(&runner, &program);
         hints.datas[tail]
             .downcast_mut::<HintProcessorData>()
             .unwrap()

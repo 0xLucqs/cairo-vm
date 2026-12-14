@@ -131,7 +131,9 @@ pub trait ResourceTracker {
     /// Enables compiled blocks for this invocation. An implementation opting in promises
     /// an unlimited budget and side-effect-free step callbacks throughout the call. Its
     /// hints must preserve initialized program words, decoded instructions, recorded
-    /// access bits and range-check bounds. Other processors retain per-instruction calls.
+    /// access bits and range-check bounds. Runtime hint extensions are supported.
+    /// Contract segments may discard unaccessed words, but accessed code must
+    /// stay immutable. Other processors retain per-instruction calls.
     fn allows_unmetered_blocks(&self) -> bool {
         false
     }

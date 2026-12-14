@@ -215,7 +215,7 @@ impl VirtualMachine {
         if self.hooks.is_some() {
             return Ok(false);
         }
-        if self.skip_instruction_execution || !hints.extra_ranges.is_empty() {
+        if self.skip_instruction_execution || hints.has_extensions() {
             return Ok(false);
         }
         let code_len = self.segments.memory.data.first().map_or(0, Vec::len);
@@ -1734,9 +1734,7 @@ pub(super) mod tests {
                             runner.vm.set_pc((code + entrypoint).unwrap());
                             for (offset, range) in ranges.iter().enumerate() {
                                 if let Some(range) = range {
-                                    hints
-                                        .extra_ranges
-                                        .insert((code.segment_index, offset).into(), *range);
+                                    hints.insert_range((code.segment_index, offset).into(), *range);
                                 }
                             }
                         }

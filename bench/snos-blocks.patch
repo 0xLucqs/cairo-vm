@@ -1,0 +1,18 @@
+Enable compiled blocks in the live SNOS benchmark host linked to this VM.
+Apply from the host crate root with git apply. This requires the rewrite
+branch's ResourceTracker trait. The SNOS processor uses the default unlimited
+budget and no per-step callbacks. Processors with custom accounting should
+keep the default or expose an exact step counter through block_step_budget.
+
+--- a/src/hint_processor/snos_hint_processor.rs
++++ b/src/hint_processor/snos_hint_processor.rs
+@@ -369,4 +369,8 @@
+ /// Default implementation (required for the VM to use the type as a hint processor).
+-impl<S: StateReader> ResourceTracker for SnosHintProcessor<'_, S> {}
++impl<S: StateReader> ResourceTracker for SnosHintProcessor<'_, S> {
++    fn allows_unmetered_blocks(&self) -> bool {
++        true
++    }
++}
+
+ #[derive(Default)]
