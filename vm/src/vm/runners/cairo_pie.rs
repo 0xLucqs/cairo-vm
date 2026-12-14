@@ -51,7 +51,9 @@ impl PartialEq for CairoPieMemory {
                 .map(|tuple| (&tuple.0, &tuple.1))
                 .collect::<HashMap<&(usize, usize), &MaybeRelocatable>>()
         }
-        as_hashmap(self) == as_hashmap(other)
+        // Replayed PIEs usually have identical segment/offset order. Fall back to
+        // maps for unordered cells and duplicate addresses (last value wins).
+        self.0 == other.0 || as_hashmap(self) == as_hashmap(other)
     }
 }
 
@@ -731,7 +733,7 @@ pub(super) mod serde_impl {
                 (segment as usize, offset as usize)
             };
 
-            let mut res = vec![];
+            let mut res = Vec::with_capacity(bytes.len() / CELL_BYTE_LEN);
             for cell_bytes in bytes.chunks(CELL_BYTE_LEN) {
                 let addr = relocatable_from_bytes(cell_bytes[0..ADDR_BYTE_LEN].try_into().ok()?);
                 let field_bytes = &cell_bytes[ADDR_BYTE_LEN..CELL_BYTE_LEN];
@@ -862,6 +864,24 @@ mod test {
     };
 
     use super::*;
+
+    #[test]
+    fn pie_memory_equality_preserves_last_value_per_address() {
+        let a = ((1, 0), MaybeRelocatable::Int(11.into()));
+        let b = ((1, 2), MaybeRelocatable::RelocatableValue((3, 1).into()));
+        let changed = (a.0, b.1.clone());
+        let memory = CairoPieMemory(vec![a.clone(), b.clone()]);
+        let encoded = memory.to_bytes(None);
+        assert_eq!(CairoPieMemory::from_bytes(&encoded).unwrap(), memory);
+        assert!(CairoPieMemory::from_bytes(&encoded[1..]).is_none());
+        assert_eq!(memory, CairoPieMemory(vec![b.clone(), a.clone()]));
+        assert_eq!(
+            memory,
+            CairoPieMemory(vec![changed.clone(), a.clone(), b.clone()])
+        );
+        assert_ne!(memory, CairoPieMemory(vec![a.clone(), b.clone(), changed]));
+        assert_ne!(memory, CairoPieMemory(vec![a]));
+    }
 
     #[test]
     fn serialize_cairo_pie_memory() {
