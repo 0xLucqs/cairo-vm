@@ -1,5 +1,5 @@
-//! Lower consecutive Cairo instructions to a register program. Inputs are read once at
-//! block entry, including dummy operands. Intermediate stack writes name registers directly.
+//! Lower consecutive Cairo instructions to a register program. Direct inputs are read once
+//! at entry. Indirect reads can follow pointers produced by earlier rows.
 //! Only a fully evaluated block commits; an unsupported value re-enters normal execution.
 
 use super::{CachedInstruction, ExecutionKind, VirtualMachine};
@@ -48,6 +48,7 @@ enum Input {
 #[derive(Clone, Copy)]
 enum Action {
     Copy(u8),
+    Load { base: u8, offset: i16 },
     Add(u8, u8),
     Mul(u8, u8),
     Sub(u8, u8),
@@ -61,7 +62,11 @@ impl Action {
     fn writes(self) -> usize {
         match self {
             Self::Call(_) => 2,
-            Self::Copy(_) | Self::Add(_, _) | Self::Mul(_, _) | Self::Sub(_, _) => 1,
+            Self::Copy(_)
+            | Self::Load { .. }
+            | Self::Add(_, _)
+            | Self::Mul(_, _)
+            | Self::Sub(_, _) => 1,
             _ => 0,
         }
     }
@@ -95,14 +100,15 @@ struct Plan {
 
 struct Scratch {
     registers: [MemoryCell; MAX_INPUTS + MAX_OUTPUTS],
-    unmarked: [usize; MAX_INPUTS],
+    // At most three operand reads per row, including indirect targets.
+    unmarked: [Relocatable; MAX_INPUTS],
 }
 
 impl Default for Scratch {
     fn default() -> Self {
         Self {
             registers: [MemoryCell::NONE; MAX_INPUTS + MAX_OUTPUTS],
-            unmarked: [0; MAX_INPUTS],
+            unmarked: [UNUSED_PC; MAX_INPUTS],
         }
     }
 }
@@ -148,6 +154,10 @@ impl Plan {
             pc.checked_add_signed(isize::try_from(offset).ok()?)
         };
         match i.kind {
+            ExecutionKind::AppendCopy if i.op1_addr == Op1Addr::Op0 => Some(Action::Load {
+                base: self.stack(i.op0_register, i.off1)?,
+                offset: i.off2,
+            }),
             ExecutionKind::AppendCopy | ExecutionKind::AppendAdd | ExecutionKind::AppendMul => {
                 let left = self.stack(i.op0_register, i.off1)?;
                 let right = self.op1(i, pc)?;
@@ -321,10 +331,9 @@ impl Plan {
             }
         }
         let segment = vm.run_context.pc.segment_index;
-        let (code, stack) = vm
-            .segments
-            .memory
-            .code_and_unvalidated_stack(segment as usize)?;
+        let memory = &vm.segments.memory;
+        let code = memory.data.get(segment as usize)?;
+        let stack = memory.data.get(1)?;
         if self.outputs != 0 && (stack.len() != ap || stack.capacity() - stack.len() < self.outputs)
         {
             return None;
@@ -340,7 +349,7 @@ impl Plan {
                     let index = base.checked_add_signed(delta)?;
                     let cell = *stack.get(index)?;
                     if !cell.is_accessed() {
-                        scratch.unmarked[unmarked_count] = index;
+                        scratch.unmarked[unmarked_count] = (1, index).into();
                         unmarked_count += 1;
                     }
                     cell
@@ -357,9 +366,28 @@ impl Plan {
             let reg = |idx: u8| scratch.registers[usize::from(idx)];
             let value = match row.action {
                 Action::Copy(src) => reg(src).into_value_cell(),
+                Action::Load { base, offset } => {
+                    let mut addr = reg(base).as_relocatable()?;
+                    addr.offset = addr.offset.checked_add_signed(offset.into())?;
+                    // Pending outputs are beyond the end of the stack. Reading one,
+                    // a hole, or a value requiring relocation or deduction falls back.
+                    let cell = memory.get_local_cell(addr)?;
+                    if !cell.is_accessed() {
+                        scratch.unmarked[unmarked_count] = addr;
+                        unmarked_count += 1;
+                    }
+                    cell.into_value_cell()
+                }
                 Action::Add(a, b) => add(reg(a), reg(b))?,
                 Action::Sub(a, b) => {
-                    MemoryCell::new((arithmetic_felt(reg(a))? - arithmetic_felt(reg(b))?).into())
+                    let (left, right) = (reg(a), reg(b));
+                    let difference = match (left.as_relocatable(), right.as_relocatable()) {
+                        (Some(x), Some(y)) if x.segment_index == y.segment_index => {
+                            Felt252::from(x.offset as i128 - y.offset as i128)
+                        }
+                        _ => arithmetic_felt(left)? - arithmetic_felt(right)?,
+                    };
+                    MemoryCell::new(difference.into())
                 }
                 Action::Mul(a, b) => {
                     MemoryCell::new((arithmetic_felt(reg(a))? * arithmetic_felt(reg(b))?).into())
@@ -402,14 +430,15 @@ impl Plan {
         }
 
         // All fallible calculations have finished; omission of step callbacks is opt-in.
+        let (code, stack) = vm
+            .segments
+            .memory
+            .code_and_unvalidated_stack(segment as usize)?;
         let output = &mut scratch.registers[MAX_INPUTS..MAX_INPUTS + self.outputs];
         for cell in &mut *output {
             cell.mark_accessed();
         }
         stack.extend_from_slice(output);
-        for &index in &scratch.unmarked[..unmarked_count] {
-            stack[index].mark_accessed();
-        }
         if !self.code_recorded {
             for row in &self.rows {
                 for word in &mut code[row.pc..row.pc + usize::from(row.words)] {
@@ -418,6 +447,9 @@ impl Plan {
             }
             vm.record_offset_range(self.limits);
             self.code_recorded = true;
+        }
+        for &address in &scratch.unmarked[..unmarked_count] {
+            vm.segments.memory.mark_as_accessed(address);
         }
         if let Some(trace) = &mut vm.trace {
             let rows = self.rows.iter().map(|row| {
@@ -1000,6 +1032,87 @@ mod tests {
             vm.run_instruction(&i)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn chained_indirect_reads_commit_only_when_all_targets_exist() {
+        // [ap] = [[ap - 1] + 2], then follow the newly loaded pointer at offset -1.
+        const LOAD_PLUS_TWO: u64 = 0x4800_8002_7fff_8000;
+        const LOAD_MINUS_ONE: u64 = 0x4800_7fff_7fff_8000;
+        let code = [(LOAD_PLUS_TWO, None), (LOAD_MINUS_ONE, None)];
+        let hints = RunHints::new(Vec::new(), &[]);
+        let stop = (0, 2).into();
+        for trace in [false, true] {
+            let make = |present| {
+                let mut v = vm(&code, &[(2, 0).into()], trace);
+                v.insert_value((2, 2).into(), (2, 2)).unwrap();
+                if present {
+                    v.insert_value((2, 1).into(), 91u32).unwrap();
+                }
+                v
+            };
+            for present in [false, true] {
+                let (mut fast, mut reference) = (make(present), make(present));
+                let mut plan = Plan::default();
+                plan.compile(&fast, stop, &hints);
+                assert_eq!(plan.rows.len(), 2);
+                let committed = plan.execute(&mut fast, &mut Scratch::default(), false, 2);
+                assert_eq!(committed.is_some(), present);
+                if present {
+                    scalar_steps(&mut reference, 2);
+                    assert_eq!(
+                        *fast.get_integer((1, 2).into()).unwrap(),
+                        Felt252::from(91u32)
+                    );
+                } else {
+                    assert_same_state(&fast, &reference);
+                    let got = BlockEngine::default()
+                        .run(&mut fast, stop, &hints)
+                        .unwrap_err();
+                    let want = generic_until(&mut reference, 2, &hints).unwrap_err();
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"));
+                    assert_eq!(fast.current_step, 1);
+                }
+                assert_same_state(&fast, &reference);
+            }
+            for budget in 0..=2 {
+                let (mut fast, mut reference) = (make(true), make(true));
+                let mut remaining = budget;
+                let ran = BlockEngine::default()
+                    .run_with_budget(&mut fast, stop, &hints, &mut remaining)
+                    .unwrap();
+                scalar_steps(&mut reference, budget);
+                assert_eq!(ran, budget != 0);
+                assert_eq!(remaining, 0);
+                assert_same_state(&fast, &reference);
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_subtraction_requires_matching_segments() {
+        let hints = RunHints::new(Vec::new(), &[]);
+        let stop = (0, 1).into();
+        for segment in [2, 3] {
+            let make = || vm(&[(SUB, None)], &[(2, 1).into(), (segment, 0).into()], true);
+            let (mut fast, mut reference) = (make(), make());
+            let mut plan = Plan::default();
+            plan.compile(&fast, stop, &hints);
+            let committed = plan.execute(&mut fast, &mut Scratch::default(), false, 1);
+            assert_eq!(committed.is_some(), segment == 2);
+            if segment == 2 {
+                scalar_steps(&mut reference, 1);
+                assert_eq!(*fast.get_integer((1, 2).into()).unwrap(), Felt252::MAX);
+            } else {
+                assert_same_state(&fast, &reference);
+                let got = BlockEngine::default()
+                    .run(&mut fast, stop, &hints)
+                    .unwrap_err();
+                let want = generic_until(&mut reference, 1, &hints).unwrap_err();
+                assert_eq!(format!("{got:?}"), format!("{want:?}"));
+            }
+            assert_same_state(&fast, &reference);
+        }
     }
 
     #[test]
