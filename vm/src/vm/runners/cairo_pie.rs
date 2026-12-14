@@ -466,8 +466,11 @@ pub(super) mod serde_impl {
         where
             S: Serializer,
         {
-            // Note: This uses an API intended only for testing.
-            serde_json::Number::from_string_unchecked(self.0.to_string()).serialize(serializer)
+            self.0
+                .to_string()
+                .parse::<serde_json::Number>()
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer)
         }
     }
 
@@ -538,14 +541,13 @@ pub(super) mod serde_impl {
         use lazy_static::lazy_static;
         lazy_static! {
             static ref CAIRO_PRIME_NUMBER: Number =
-                Number::from_string_unchecked(CAIRO_PRIME.to_string());
+                CAIRO_PRIME.to_string().parse().expect("valid Cairo prime");
         }
 
         pub fn serialize<S>(_value: &(), serializer: S) -> Result<S::Ok, S::Error>
         where
             S: Serializer,
         {
-            // Note: This uses an API intended only for testing.
             CAIRO_PRIME_NUMBER.serialize(serializer)
         }
 
@@ -864,6 +866,24 @@ mod test {
     };
 
     use super::*;
+
+    #[test]
+    fn pie_field_numbers_are_exact_unquoted_decimals() {
+        #[derive(Serialize, Deserialize)]
+        struct Data(#[serde(with = "serde_impl::program_data")] Vec<MaybeRelocatable>);
+        let max = -Felt252::ONE;
+        let data = Data(vec![Felt252::ZERO.into(), Felt252::ONE.into(), max.into()]);
+        let json = serde_json::to_string(&data).unwrap();
+        assert_eq!(json, format!("[0,1,{}]", max.to_biguint()));
+        assert_eq!(serde_json::from_str::<Data>(&json).unwrap().0, data.0);
+
+        #[derive(Serialize, Deserialize)]
+        struct Prime(#[serde(with = "serde_impl::prime")] ());
+        let json = serde_json::to_string(&Prime(())).unwrap();
+        assert_eq!(json, crate::utils::CAIRO_PRIME.to_string());
+        serde_json::from_str::<Prime>(&json).unwrap();
+        assert!(serde_json::from_str::<Prime>("1").is_err());
+    }
 
     #[test]
     fn pie_memory_equality_preserves_last_value_per_address() {
