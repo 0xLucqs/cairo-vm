@@ -48,13 +48,29 @@ enum Input {
 #[derive(Clone, Copy)]
 enum Action {
     Copy(u8),
-    Load { base: u8, offset: i16 },
+    Load {
+        base: u8,
+        offset: i16,
+    },
     Add(u8, u8),
     Mul(u8, u8),
     Sub(u8, u8),
+    CheckAdd {
+        dst: u8,
+        left: u8,
+        right: u8,
+    },
+    Advance(isize),
     Call(usize),
-    Return { fp: u8, pc: u8 },
-    Jnz { condition: u8, target: usize },
+    Return {
+        fp: u8,
+        pc: u8,
+    },
+    Jnz {
+        condition: u8,
+        target: usize,
+        increment: bool,
+    },
     Jump(usize),
 }
 
@@ -148,11 +164,12 @@ impl Plan {
     }
 
     fn lower(&mut self, i: CachedInstruction, pc: usize, code: &[MemoryCell]) -> Option<Action> {
-        let target = || {
+        let displacement = || {
             // Folding only recognized signed immediates avoids speculative field arithmetic.
             let offset = small_signed_felt(&code.get(pc + 1)?.as_felt()?)?;
-            pc.checked_add_signed(isize::try_from(offset).ok()?)
+            isize::try_from(offset).ok()
         };
+        let target = || pc.checked_add_signed(displacement()?);
         match i.kind {
             ExecutionKind::AppendCopy if i.op1_addr == Op1Addr::Op0 => Some(Action::Load {
                 base: self.stack(i.op0_register, i.off1)?,
@@ -183,20 +200,37 @@ impl Plan {
                 Some(Action::Jnz {
                     condition,
                     target: target()?,
+                    increment: i.ap_update == ApUpdate::Add1,
+                })
+            }
+            ExecutionKind::Generic
+                if i.opcode_extension == OpcodeExtension::Stone
+                    && i.opcode == Opcode::AssertEq
+                    && i.pc_update == PcUpdate::Regular
+                    && i.ap_update == ApUpdate::Regular
+                    && i.res == Res::Add
+                    && matches!(i.op1_addr, Op1Addr::AP | Op1Addr::FP) =>
+            {
+                Some(Action::CheckAdd {
+                    dst: self.stack(i.dst_register, i.off0)?,
+                    left: self.stack(i.op0_register, i.off1)?,
+                    right: self.op1(i, pc)?,
                 })
             }
             ExecutionKind::Generic
                 if i.opcode_extension == OpcodeExtension::Stone
                     && i.opcode == Opcode::NOp
-                    && i.pc_update == PcUpdate::JumpRel
-                    && i.ap_update == ApUpdate::Regular
                     && i.res == Res::Op1
                     && i.op1_addr == Op1Addr::Imm
                     && i.off2 == 1 =>
             {
                 self.stack(i.dst_register, i.off0)?;
                 self.stack(i.op0_register, i.off1)?;
-                Some(Action::Jump(target()?))
+                match (i.pc_update, i.ap_update) {
+                    (PcUpdate::JumpRel, ApUpdate::Regular) => Some(Action::Jump(target()?)),
+                    (PcUpdate::Regular, ApUpdate::Add) => Some(Action::Advance(displacement()?)),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -288,6 +322,12 @@ impl Plan {
                     self.frame_delta = Some(self.outputs as u8);
                     target
                 }
+                // Past an AP adjustment the output count no longer locates the stack top.
+                Action::Advance(0) => self.end,
+                Action::Advance(_)
+                | Action::Jnz {
+                    increment: true, ..
+                } => break,
                 // Unlike the program cache, contract decoding can see untaken paths.
                 // End at a branch instead of speculating on which path will execute.
                 Action::Jnz { .. } if segment != 0 => break,
@@ -321,7 +361,7 @@ impl Plan {
         }
         let ap = vm.run_context.ap;
         let fp = vm.run_context.fp;
-        let next_ap = ap.checked_add(self.outputs)?;
+        let mut next_ap = ap.checked_add(self.outputs)?;
         let final_step = vm.current_step.checked_add(self.rows.len())?;
         if let Some(trace) = &vm.trace {
             if trace.capacity() - trace.len() < self.rows.len()
@@ -379,6 +419,18 @@ impl Plan {
                     cell.into_value_cell()
                 }
                 Action::Add(a, b) => add(reg(a), reg(b))?,
+                Action::CheckAdd { dst, left, right } => {
+                    // A missing operand or a mismatch needs the interpreter's deductions
+                    // and precise failure state. No speculative writes are visible yet.
+                    if add(reg(left), reg(right))? != reg(dst).into_value_cell() {
+                        return None;
+                    }
+                    continue;
+                }
+                Action::Advance(delta) => {
+                    next_ap = next_ap.checked_add_signed(delta)?;
+                    continue;
+                }
                 Action::Sub(a, b) => {
                     let (left, right) = (reg(a), reg(b));
                     let difference = match (left.as_relocatable(), right.as_relocatable()) {
@@ -406,7 +458,14 @@ impl Plan {
                     next_fp = reg(fp).as_relocatable()?.offset;
                     break;
                 }
-                Action::Jnz { condition, target } => {
+                Action::Jnz {
+                    condition,
+                    target,
+                    increment,
+                } => {
+                    if increment {
+                        next_ap = next_ap.checked_add(1)?;
+                    }
                     let actual = if reg(condition).as_felt() == Some(Felt252::ZERO) {
                         row.pc + 2
                     } else {
@@ -1032,6 +1091,66 @@ mod tests {
             vm.run_instruction(&i)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn compiled_ap_adjustments_preserve_trace_and_stop_before_new_stack_top() {
+        const ADVANCE: u64 = 0x0407_8001_7fff_7fff;
+        const JNZ_INC: u64 = 0x0a07_8001_7fff_7fff;
+        let hints = RunHints::new(Vec::new(), &[]);
+        for (word, delta, condition, expected_pc, expected_ap) in [
+            (ADVANCE, 3, 0, 3, 5),
+            (ADVANCE, -1, 0, 3, 1),
+            (ADVANCE, 0, 0, 4, 3),
+            (JNZ_INC, 3, 0, 3, 3),
+            (JNZ_INC, 3, 1, 4, 3),
+        ] {
+            let code = [(COPY, None), (word, Some(delta)), (COPY, None)];
+            let make = || vm(&code, &[condition.into()], true);
+            let (mut fast, mut reference) = (make(), make());
+            let mut plan = Plan::default();
+            plan.compile(&fast, (0, 4).into(), &hints);
+            let steps = if delta == 0 { 3 } else { 2 };
+            assert_eq!(plan.rows.len(), steps);
+            plan.execute(&mut fast, &mut Scratch::default(), false, steps)
+                .unwrap();
+            scalar_steps(&mut reference, steps);
+            assert_same_state(&fast, &reference);
+            assert_eq!(fast.get_pc(), (0, expected_pc).into());
+            assert_eq!(fast.get_ap(), (1, expected_ap).into());
+        }
+    }
+
+    #[test]
+    fn read_only_add_checks_fall_back_for_deduction_or_failure() {
+        // [ap - 3] = [ap - 2] + [ap - 1]
+        const CHECK: u64 = 0x4030_7fff_7ffe_7ffd;
+        let hints = RunHints::new(Vec::new(), &[]);
+        let stop = (0, 1).into();
+        for dst in [Some(9), None, Some(10)] {
+            let make = || {
+                let mut v = vm(&[(CHECK, None)], &[9.into(), 2.into(), 7.into()], true);
+                v.segments.memory.data[1][0] =
+                    dst.map_or(MemoryCell::NONE, |n| MemoryCell::new(n.into()));
+                v
+            };
+            let (mut fast, mut reference) = (make(), make());
+            let mut plan = Plan::default();
+            plan.compile(&fast, stop, &hints);
+            let committed = plan.execute(&mut fast, &mut Scratch::default(), false, 1);
+            assert_eq!(committed.is_some(), dst == Some(9));
+            let result = if committed.is_none() {
+                assert_same_state(&fast, &reference);
+                BlockEngine::default()
+                    .run(&mut fast, stop, &hints)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            let expected = generic_until(&mut reference, 1, &hints);
+            assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+            assert_same_state(&fast, &reference);
+        }
     }
 
     #[test]

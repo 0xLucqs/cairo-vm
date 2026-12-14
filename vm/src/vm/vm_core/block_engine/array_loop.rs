@@ -108,7 +108,12 @@ impl ArrayLoop {
                     builder.outputs += 1;
                 }
                 ExecutionKind::Jnz if guard.is_none() => {
-                    let Action::Jnz { condition, target } = builder.lower(i, pc, code)? else {
+                    let Action::Jnz {
+                        condition,
+                        target,
+                        increment: false,
+                    } = builder.lower(i, pc, code)?
+                    else {
                         return None;
                     };
                     let Action::Sub(a, b) =

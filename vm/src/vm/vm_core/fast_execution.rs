@@ -101,7 +101,7 @@ impl CachedInstruction {
                 kind = ExecutionKind::Return;
             } else if i.opcode == Opcode::NOp
                 && i.pc_update == PcUpdate::Jnz
-                && i.ap_update == ApUpdate::Regular
+                && matches!(i.ap_update, ApUpdate::Regular | ApUpdate::Add1)
             {
                 kind = ExecutionKind::Jnz;
             }
@@ -790,6 +790,10 @@ impl VirtualMachine {
     }
 
     fn try_jnz_instruction(&mut self, instruction: CachedInstruction) -> bool {
+        let increment = usize::from(instruction.ap_update == ApUpdate::Add1);
+        let Some(next_ap) = self.run_context.ap.checked_add(increment) else {
+            return false;
+        };
         let Some(dst_addr) = self.register_address(instruction.dst_register, instruction.off0)
         else {
             return false;
@@ -827,6 +831,7 @@ impl VirtualMachine {
                 op1_addr,
             },
         );
+        self.run_context.ap = next_ap;
         self.run_context.pc = next_pc;
         self.current_step += 1;
         true
@@ -1017,6 +1022,7 @@ pub(super) mod tests {
         const CALL: u128 = 0x1104800180018000;
         const RET: u128 = 0x208b7fff7fff7ffe;
         const JNZ: u128 = 0x020780017fff7fff;
+        const JNZ_INC: u128 = 0x0a0680017fff8000;
         for trace in [false, true] {
             let values: [MaybeRelocatable; 5] = [
                 Felt252::ZERO.into(),
@@ -1066,6 +1072,12 @@ pub(super) mod tests {
             let destinations: [MaybeRelocatable; 3] =
                 [Felt252::ZERO.into(), Felt252::ONE.into(), (2, 0).into()];
             for dst in destinations {
+                // A hint can prefill the condition at AP before the branch advances it.
+                compare_instruction(
+                    || fixture(JNZ_INC, &[Some(7.into()), Some(dst.clone())], 1, 1, trace),
+                    JNZ_INC,
+                    true,
+                );
                 compare_instruction(
                     || fixture(JNZ, &[Some(dst.clone())], 1, 1, trace),
                     JNZ,

@@ -93,7 +93,11 @@ impl FrameTransfer {
                     }
                 }
                 Action::Copy(a) => reg(a)?,
-                Action::Jnz { condition, target } if guard.is_none() && target != row.pc + 2 => {
+                Action::Jnz {
+                    condition,
+                    target,
+                    increment: false,
+                } if guard.is_none() && target != row.pc + 2 => {
                     guard = Some(match reg(condition)? {
                         Value::Arg(x) => (x, None),
                         Value::Shift(x, shift) => (x, Some(shift)),
