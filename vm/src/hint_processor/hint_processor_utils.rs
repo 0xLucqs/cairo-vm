@@ -62,17 +62,21 @@ pub fn get_maybe_relocatable_from_reference(
         &hint_reference.ap_tracking_data,
         ap_tracking,
     )?;
-    let offset2 = get_offset_value(
-        vm,
-        &hint_reference.offset2,
-        &hint_reference.ap_tracking_data,
-        ap_tracking,
-    )?;
-    let mut val = match hint_reference.offset2 {
-        OffsetValue::Reference(_, _, _, true)
-        | OffsetValue::Immediate(_)
-        | OffsetValue::Value(_) => offset1.add(&offset2).ok()?,
-        OffsetValue::Reference(_, _, _, false) => offset1.sub(&offset2).ok()?,
+    let mut val = if matches!(hint_reference.offset2, OffsetValue::Value(0)) {
+        offset1
+    } else {
+        let offset2 = get_offset_value(
+            vm,
+            &hint_reference.offset2,
+            &hint_reference.ap_tracking_data,
+            ap_tracking,
+        )?;
+        match hint_reference.offset2 {
+            OffsetValue::Reference(_, _, _, true)
+            | OffsetValue::Immediate(_)
+            | OffsetValue::Value(_) => offset1.add(&offset2).ok()?,
+            OffsetValue::Reference(_, _, _, false) => offset1.sub(&offset2).ok()?,
+        }
     };
     let deref_count =
         u8::from(hint_reference.inner_dereference) + u8::from(hint_reference.outer_dereference);
@@ -94,13 +98,17 @@ pub fn compute_addr_from_reference(
         &hint_reference.ap_tracking_data,
         ap_tracking,
     )?;
-    let offset2 = get_offset_value(
-        vm,
-        &hint_reference.offset2,
-        &hint_reference.ap_tracking_data,
-        ap_tracking,
-    )?;
-    let mut val = offset1.add(&offset2).ok()?;
+    let mut val = if matches!(hint_reference.offset2, OffsetValue::Value(0)) {
+        offset1
+    } else {
+        let offset2 = get_offset_value(
+            vm,
+            &hint_reference.offset2,
+            &hint_reference.ap_tracking_data,
+            ap_tracking,
+        )?;
+        offset1.add(&offset2).ok()?
+    };
     if hint_reference.inner_dereference {
         val = vm.get_maybe(&val)?;
     };
@@ -349,6 +357,78 @@ mod tests {
             get_maybe_relocatable_from_reference(&vm, &hint_ref, &ApTracking::new()),
             None
         );
+    }
+
+    #[test]
+    fn zero_value_offset_matches_immediate_zero_for_fp_and_ap() {
+        let mut vm = vm!();
+        vm.segments = segments![((1, 1), 7), ((1, 2), (3, 4))];
+
+        for register in [Register::FP, Register::AP] {
+            let mut value_reference = HintReference {
+                offset1: OffsetValue::Reference(register, 1, true, true),
+                offset2: OffsetValue::Value(0),
+                inner_dereference: false,
+                outer_dereference: false,
+                ap_tracking_data: Some(ApTracking::new()),
+                cairo_type: None,
+            };
+            let value_with_zero =
+                get_maybe_relocatable_from_reference(&vm, &value_reference, &ApTracking::new());
+            value_reference.offset2 = OffsetValue::Immediate(Felt252::ZERO);
+            assert_eq!(value_with_zero, Some(mayberelocatable!(7)));
+            assert_eq!(
+                value_with_zero,
+                get_maybe_relocatable_from_reference(&vm, &value_reference, &ApTracking::new())
+            );
+
+            value_reference.offset1 = OffsetValue::Reference(register, 2, false, true);
+            value_reference.offset2 = OffsetValue::Value(0);
+            let pointer_with_zero =
+                get_maybe_relocatable_from_reference(&vm, &value_reference, &ApTracking::new());
+            value_reference.offset2 = OffsetValue::Immediate(Felt252::ZERO);
+            assert_eq!(pointer_with_zero, Some(mayberelocatable!(1, 2)));
+            assert_eq!(
+                pointer_with_zero,
+                get_maybe_relocatable_from_reference(&vm, &value_reference, &ApTracking::new())
+            );
+        }
+    }
+
+    #[test]
+    fn zero_value_offset_matches_immediate_zero_for_address_and_missing_deref() {
+        let mut vm = vm!();
+        vm.segments = segments![((1, 1), (3, 4))];
+
+        for register in [Register::FP, Register::AP] {
+            let mut reference = HintReference {
+                offset1: OffsetValue::Reference(register, 1, false, true),
+                offset2: OffsetValue::Value(0),
+                inner_dereference: true,
+                outer_dereference: false,
+                ap_tracking_data: Some(ApTracking::new()),
+                cairo_type: None,
+            };
+            let address_with_zero =
+                compute_addr_from_reference(&reference, &vm, &ApTracking::new());
+            reference.offset2 = OffsetValue::Immediate(Felt252::ZERO);
+            assert_eq!(address_with_zero, Some(relocatable!(3, 4)));
+            assert_eq!(
+                address_with_zero,
+                compute_addr_from_reference(&reference, &vm, &ApTracking::new())
+            );
+
+            let mut missing = reference.clone();
+            missing.offset1 = OffsetValue::Reference(register, 9, false, true);
+            missing.offset2 = OffsetValue::Value(0);
+            let missing_with_zero =
+                get_maybe_relocatable_from_reference(&vm, &missing, &ApTracking::new());
+            missing.offset2 = OffsetValue::Immediate(Felt252::ZERO);
+            let missing_with_immediate_zero =
+                get_maybe_relocatable_from_reference(&vm, &missing, &ApTracking::new());
+            assert_eq!(missing_with_zero, None);
+            assert_eq!(missing_with_immediate_zero, None);
+        }
     }
 
     #[test]

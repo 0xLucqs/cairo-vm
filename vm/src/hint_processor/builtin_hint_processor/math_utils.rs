@@ -29,6 +29,7 @@ use crate::{
 use num_bigint::{BigUint, Sign};
 use num_integer::Integer;
 use num_traits::One;
+use ruint::aliases::U256;
 
 use super::{
     hint_utils::{get_maybe_relocatable_from_var_name, get_relocatable_from_var_name},
@@ -100,45 +101,49 @@ pub fn assert_le_felt(
     let prime_over_2_high = constants
         .get(PRIME_OVER_2_HIGH)
         .ok_or_else(|| HintError::MissingConstant(Box::new(PRIME_OVER_2_HIGH)))?;
-    let a = get_integer_from_var_name("a", vm, ids_data, ap_tracking)?.to_biguint();
-    let b = get_integer_from_var_name("b", vm, ids_data, ap_tracking)?.to_biguint();
+    let a = get_integer_from_var_name("a", vm, ids_data, ap_tracking)?;
+    let b = get_integer_from_var_name("b", vm, ids_data, ap_tracking)?;
     let range_check_ptr = get_ptr_from_var_name("range_check_ptr", vm, ids_data, ap_tracking)?;
 
-    // TODO: use UnsignedInteger for this
-    let prime_div2 = prime_div_constant(2)?;
-    let prime_div3 = prime_div_constant(3)?;
-
-    if a > b {
-        return Err(HintError::NonLeFelt252(Box::new((
-            Felt252::from(&a),
-            Felt252::from(&b),
-        ))));
+    // The three lengths are nonnegative and sum to p - 1. Use canonical integer
+    // limbs throughout, including for Euclidean division by the program constants.
+    lazy_static! {
+        static ref MAX_FELT: U256 = U256::from_limbs(Felt252::MAX.to_le_digits());
+        static ref PRIME_DIV_3: U256 = (*MAX_FELT + U256::ONE) / U256::from(3);
+        static ref PRIME_DIV_2: U256 = (*MAX_FELT + U256::ONE) / U256::from(2);
+    }
+    let lower = U256::from_limbs(a.to_le_digits());
+    let upper = U256::from_limbs(b.to_le_digits());
+    if lower > upper {
+        return Err(HintError::NonLeFelt252(Box::new((a, b))));
     }
 
-    let arc1 = &b - &a;
-    let arc2 = &*CAIRO_PRIME - 1_u32 - &b;
-    let mut lengths_and_indices = [(&a, 0_i32), (&arc1, 1_i32), (&arc2, 2_i32)];
-    lengths_and_indices.sort();
-    // TODO: I believe this check can be removed
-    if lengths_and_indices[0].0 > &prime_div3 || lengths_and_indices[1].0 > &prime_div2 {
+    let mut arcs = [(lower, 0_u8), (upper - lower, 1), (*MAX_FELT - upper, 2)];
+    // Include the index in the order to preserve Python's tie breaking.
+    arcs.sort_unstable();
+    let [(short, _), (middle, _), (_, excluded)] = arcs;
+    let felt = |n: U256| Felt252::from_bytes_le(&n.to_le_bytes());
+    if short > *PRIME_DIV_3 || middle > *PRIME_DIV_2 {
         return Err(HintError::ArcTooBig(Box::new((
-            Felt252::from(&lengths_and_indices[0].0.clone()),
-            Felt252::from(&prime_div3),
-            Felt252::from(&lengths_and_indices[1].0.clone()),
-            Felt252::from(&prime_div2),
+            felt(short),
+            felt(*PRIME_DIV_3),
+            felt(middle),
+            felt(*PRIME_DIV_2),
         ))));
     }
-
-    let excluded = lengths_and_indices[2].1;
     exec_scopes.assign_or_update_variable("excluded", any_box!(Felt252::from(excluded)));
 
-    let (q_0, r_0) = (lengths_and_indices[0].0).div_mod_floor(&prime_over_3_high.to_biguint());
-    let (q_1, r_1) = (lengths_and_indices[1].0).div_mod_floor(&prime_over_2_high.to_biguint());
-
-    vm.insert_value(range_check_ptr, Felt252::from(&r_0))?;
-    vm.insert_value((range_check_ptr + 1_i32)?, Felt252::from(&q_0))?;
-    vm.insert_value((range_check_ptr + 2_i32)?, Felt252::from(&r_1))?;
-    vm.insert_value((range_check_ptr + 3_i32)?, Felt252::from(&q_1))?;
+    let split = |length: U256, divisor: &Felt252| {
+        let divisor = U256::from_limbs(divisor.to_le_digits());
+        assert!(!divisor.is_zero(), "attempt to divide by zero");
+        length.div_rem(divisor)
+    };
+    let (q_0, r_0) = split(short, prime_over_3_high);
+    let (q_1, r_1) = split(middle, prime_over_2_high);
+    vm.insert_value(range_check_ptr, felt(r_0))?;
+    vm.insert_value((range_check_ptr + 1_i32)?, felt(q_0))?;
+    vm.insert_value((range_check_ptr + 2_i32)?, felt(r_1))?;
+    vm.insert_value((range_check_ptr + 3_i32)?, felt(q_1))?;
     Ok(())
 }
 
@@ -669,12 +674,6 @@ fn div_prime_by_bound(bound: Felt252) -> Result<Felt252, VirtualMachineError> {
     Ok(Felt252::from(&limit))
 }
 
-fn prime_div_constant(bound: u32) -> Result<BigUint, VirtualMachineError> {
-    let prime: &BigUint = &CAIRO_PRIME;
-    let limit = prime / bound;
-    Ok(limit)
-}
-
 /* Implements hint:
    %{
        ids.a_lsb = ids.a & 1
@@ -899,6 +898,74 @@ mod tests {
             run_hint!(vm, ids_data, hint_code),
             Err(HintError::IdentifierNotInteger(bx)) if bx.as_ref() == "a"
         );
+    }
+
+    #[test]
+    fn assert_le_felt_matches_biguint_arc_splits_and_ties() {
+        let max = &*CAIRO_PRIME - 1u32;
+        let half = &max / 2u32;
+        let third = &max / 3u32;
+        let values = [
+            BigUint::zero(),
+            BigUint::one(),
+            (&third - 1u32),
+            third.clone(),
+            &third + 1u32,
+            &half - 1u32,
+            half.clone(),
+            &half + 1u32,
+            &third * 2u32,
+            &max - 1u32,
+            max.clone(),
+        ];
+        for (d3, d2) in [
+            (Felt252::ONE, Felt252::MAX),
+            (
+                felt_hex!("2AAAAAAAAAAAAB05555555555555556"),
+                felt_hex!("4000000000000088000000000000001"),
+            ),
+        ] {
+            let constants = HashMap::from([
+                (
+                    "starkware.cairo.common.math.assert_le_felt.PRIME_OVER_3_HIGH".to_owned(),
+                    d3,
+                ),
+                (
+                    "starkware.cairo.common.math.assert_le_felt.PRIME_OVER_2_HIGH".to_owned(),
+                    d2,
+                ),
+            ]);
+            for a in &values {
+                for b in values.iter().filter(|b| *b >= a) {
+                    let mut arcs = [(a.clone(), 0), (b - a, 1), (&max - b, 2)];
+                    arcs.sort();
+                    let (q0, r0) = arcs[0].0.div_mod_floor(&d3.to_biguint());
+                    let (q1, r1) = arcs[1].0.div_mod_floor(&d2.to_biguint());
+                    let mut vm = vm_with_range_check!();
+                    vm.run_context.fp = 3;
+                    vm.segments = segments![((1, 2), (2, 0))];
+                    vm.insert_value((1, 0).into(), Felt252::from(a)).unwrap();
+                    vm.insert_value((1, 1).into(), Felt252::from(b)).unwrap();
+                    add_segments!(vm, 1);
+                    let ids = ids_data!["a", "b", "range_check_ptr"];
+                    let mut scopes = ExecutionScopes::new();
+                    assert_le_felt(&mut vm, &mut scopes, &ids, &ApTracking::new(), &constants)
+                        .unwrap();
+                    assert_eq!(
+                        scopes.get::<Felt252>("excluded").unwrap(),
+                        Felt252::from(arcs[2].1),
+                        "a={a} b={b}"
+                    );
+                    for (i, expected) in [r0, q0, r1, q1].iter().enumerate() {
+                        assert_eq!(
+                            *vm.get_integer((2, i).into()).unwrap(),
+                            Felt252::from(expected),
+                            "a={a} b={b} cell={i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
