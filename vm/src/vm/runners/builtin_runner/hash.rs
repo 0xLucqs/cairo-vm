@@ -1,16 +1,61 @@
 use crate::air_private_input::{PrivateInput, PrivateInputPair};
 use crate::types::builtin_name::BuiltinName;
-use crate::types::instance_definitions::pedersen_instance_def::CELLS_PER_HASH;
+use crate::types::instance_definitions::pedersen_instance_def::{
+    CELLS_PER_HASH, INPUT_CELLS_PER_HASH,
+};
 use crate::types::relocatable::{MaybeRelocatable, Relocatable};
 use crate::vm::errors::memory_errors::MemoryError;
 use crate::vm::errors::runner_errors::RunnerError;
+use crate::vm::errors::vm_errors::VirtualMachineError;
 use crate::vm::runners::cairo_pie::BuiltinAdditionalData;
-use crate::vm::vm_memory::memory::Memory;
+use crate::vm::vm_memory::memory::{Memory, MemoryCell};
 use crate::vm::vm_memory::memory_segments::MemorySegmentManager;
 use crate::Felt252;
 use num_integer::Integer;
-use starknet_types_core::hash::StarkHash;
+use starknet_types_core::hash::{Pedersen, StarkHash};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::thread;
+
+const BATCH_SIZE: usize = 8192;
+const MIN_HASHES_PER_WORKER: usize = 64;
+const MAX_WORKERS: usize = 8;
+type HashJob = ([Felt252; 2], Felt252);
+
+// Workers only see unique input pairs and private output slots, never the VM.
+// A failed spawn leaves the entire batch uncommitted for the scalar path.
+fn hash_batch(jobs: &mut [HashJob]) -> bool {
+    fn compute(chunk: &mut [HashJob]) {
+        for ([x, y], result) in chunk {
+            *result = Pedersen::hash(x, y);
+        }
+    }
+
+    let workers = (jobs.len() / MIN_HASHES_PER_WORKER).min(MAX_WORKERS);
+    if workers < 2 {
+        compute(jobs);
+        return true;
+    }
+    let workers = workers.min(thread::available_parallelism().map_or(1, usize::from));
+    if workers == 1 {
+        compute(jobs);
+        return true;
+    }
+    thread::scope(|scope| {
+        let mut chunks = jobs.chunks_mut(jobs.len().div_ceil(workers));
+        let local = chunks.next().unwrap();
+        for chunk in chunks {
+            if thread::Builder::new()
+                .spawn_scoped(scope, || compute(chunk))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        compute(local);
+        true
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct HashBuiltinRunner {
@@ -86,11 +131,70 @@ impl HashBuiltinRunner {
                     return Ok(Some((*hash).into()));
                 }
             }
-            let result = starknet_types_core::hash::Pedersen::hash(num_b, num_a);
+            let result = Pedersen::hash(num_b, num_a);
             *last_hash = Some((inputs, result));
             return Ok(Some(MaybeRelocatable::from(result)));
         }
         Ok(None)
+    }
+
+    /// Return the number of complete instances handled. The caller resumes serial
+    /// deduction at the first unprocessed batch, including any temporary addresses.
+    pub(super) fn verify_batches(
+        &self,
+        segment: &[MemoryCell],
+        mut check: impl FnMut(usize, MaybeRelocatable) -> Result<(), VirtualMachineError>,
+    ) -> Result<usize, VirtualMachineError> {
+        const STRIDE: usize = CELLS_PER_HASH as usize;
+        const OUTPUT: usize = INPUT_CELLS_PER_HASH as usize;
+        const MODULUS: [u64; 4] = [(1_u64 << 59) + 17, 0, 0, 1];
+        let mut done = 0;
+        let mut verified = self.verified_addresses.borrow_mut();
+        let mut indices = HashMap::new();
+        let mut jobs = Vec::new();
+        let mut outputs = Vec::new();
+        for batch in segment.chunks(BATCH_SIZE * STRIDE) {
+            if batch.len() < 2 * MIN_HASHES_PER_WORKER * STRIDE {
+                break;
+            }
+            indices.clear();
+            jobs.clear();
+            outputs.clear();
+            for (i, instance) in batch.chunks_exact(STRIDE).enumerate() {
+                let offset = (done + i) * STRIDE + OUTPUT;
+                if verified.get(offset).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(x), Some(y)) = (instance[0].as_felt(), instance[1].as_felt()) else {
+                    return Ok(done);
+                };
+                // Never speculatively hash an invalid raw field element past an earlier error.
+                if x.to_raw() >= MODULUS || y.to_raw() >= MODULUS {
+                    return Ok(done);
+                }
+                let index = *indices.entry([x, y]).or_insert_with(|| {
+                    jobs.push(([x, y], Felt252::ZERO));
+                    jobs.len() - 1
+                });
+                outputs.push((offset, index));
+            }
+            if !hash_batch(&mut jobs) {
+                break;
+            }
+            // As in deduce_memory_cell, mark even the first mismatching address,
+            // but never expose later addresses or cache entries on failure.
+            for &(offset, index) in &outputs {
+                let (inputs, result) = jobs[index];
+                if verified.len() <= offset {
+                    verified.resize(offset + 1, false);
+                }
+                verified[offset] = true;
+                self.last_hash.replace(Some((inputs, result)));
+                check(offset, result.into())?;
+            }
+            done += batch.len() / STRIDE;
+        }
+        Ok(done)
     }
 
     pub fn get_additional_data(&self) -> BuiltinAdditionalData {
@@ -143,6 +247,149 @@ mod tests {
     use crate::{felt_hex, relocatable};
 
     use crate::vm::{errors::memory_errors::MemoryError, runners::builtin_runner::BuiltinRunner};
+
+    const STRIDE: usize = CELLS_PER_HASH as usize;
+    const OUTPUT: usize = INPUT_CELLS_PER_HASH as usize;
+
+    // Replay the original per-address API as the reference, including its state
+    // *after* a failed verification. The error stops verification mid-batch.
+    fn compare_serial<const FILL_HOLES: bool>(memory: &Memory, initial: HashBuiltinRunner) {
+        let serial = initial.clone();
+        let batched = BuiltinRunner::Hash(initial);
+        let expected = (|| {
+            let mut missing = Vec::new();
+            for offset in (OUTPUT..memory.data[0].len()).step_by(STRIDE) {
+                let Some(value) = serial
+                    .deduce_memory_cell((0, offset).into(), memory)
+                    .unwrap()
+                else {
+                    continue;
+                };
+                match memory.data[0][offset].get_value() {
+                    Some(actual) if actual != value => return Err((value, Some(actual))),
+                    None if FILL_HOLES => missing.push((offset, MemoryCell::new(value))),
+                    _ => {}
+                }
+            }
+            Ok(missing)
+        })();
+        let actual = batched
+            .check_output_cells::<FILL_HOLES>(memory)
+            .map_err(|error| {
+                let VirtualMachineError::InconsistentAutoDeduction(details) = error else {
+                    panic!("unexpected verification error: {error:?}");
+                };
+                let (name, value, actual) = *details;
+                assert_eq!(name, BuiltinName::pedersen);
+                (value, actual)
+            });
+        assert_eq!(expected, actual);
+        let BuiltinRunner::Hash(hash) = batched else {
+            unreachable!()
+        };
+        assert_eq!(hash.get_additional_data(), serial.get_additional_data());
+        assert_eq!(hash.last_hash, serial.last_hash);
+        assert_eq!(hash.verified_addresses, serial.verified_addresses);
+    }
+
+    fn hash_memory(count: usize) -> Memory {
+        let mut memory = Memory::new();
+        let mut cells = Vec::with_capacity(count * STRIDE);
+        for i in 0..count {
+            let x = Felt252::from(i);
+            let y = Felt252::from(count - i);
+            cells.extend([
+                MemoryCell::new(x.into()),
+                MemoryCell::new(y.into()),
+                MemoryCell::NONE,
+            ]);
+        }
+        memory.data.push(cells);
+        memory
+    }
+
+    #[test]
+    fn batch_matches_serial_for_mixed_outputs_and_preverified_addresses() {
+        let count = 3 * MIN_HASHES_PER_WORKER + 1;
+        let mut memory = hash_memory(count);
+        let hash = HashBuiltinRunner::new(Some(8), true);
+        let first = hash
+            .deduce_memory_cell((0, OUTPUT).into(), &memory)
+            .unwrap()
+            .unwrap();
+        // Preverified addresses are trusted, even if a different value is present.
+        memory.data[0][OUTPUT] = MemoryCell::new(Felt252::ONE.into());
+        // Duplicate inputs separated by distinct pairs must still check both addresses.
+        let last = (count - 1) * STRIDE;
+        memory.data[0].copy_within(0..OUTPUT, STRIDE * 2);
+        memory.data[0].copy_within(0..OUTPUT, last);
+        memory.data[0][last + OUTPUT] = MemoryCell::new(first);
+        memory.data[0][last].mark_accessed();
+        memory.data[0].extend([MemoryCell::NONE; OUTPUT]);
+        compare_serial::<true>(&memory, hash.clone());
+        compare_serial::<false>(&memory, hash.clone());
+        memory.data[0][last + OUTPUT] = MemoryCell::new((1, 5).into());
+        compare_serial::<true>(&memory, hash.clone());
+        memory.data[0][STRIDE * 5 + OUTPUT] = MemoryCell::new(Felt252::ZERO.into());
+        compare_serial::<true>(&memory, hash.clone());
+        compare_serial::<false>(&memory, hash);
+    }
+
+    #[test]
+    fn batch_falls_back_for_missing_and_relocated_inputs() {
+        let mut memory = hash_memory(2 * MIN_HASHES_PER_WORKER);
+        memory.data[0][STRIDE] = MemoryCell::new((-1, 0).into());
+        memory.data[0][STRIDE * 2] = MemoryCell::NONE;
+        memory.data[0][STRIDE * 3] = MemoryCell::new((0, 0).into());
+        memory
+            .add_relocation_rule((-1, 0).into(), Felt252::TWO.into())
+            .unwrap();
+        compare_serial::<true>(&memory, HashBuiltinRunner::new(None, true));
+    }
+
+    #[test]
+    fn batch_does_not_speculate_past_errors_on_noncanonical_inputs() {
+        let mut memory = hash_memory(2 * MIN_HASHES_PER_WORKER);
+        memory.data[0][OUTPUT] = MemoryCell::new((0, 0).into());
+        memory.data[0][STRIDE] = MemoryCell::new(Felt252::from_raw([1 << 59 | 42, 0, 0, 0]).into());
+        let hash = HashBuiltinRunner::new(None, true);
+        assert_eq!(
+            hash.verify_batches(&memory.data[0], |_, _| unreachable!())
+                .unwrap(),
+            0
+        );
+        compare_serial::<false>(&memory, hash);
+    }
+
+    #[test]
+    fn batch_preserves_verified_prefix_and_serial_tail() {
+        let mut memory = Memory::new();
+        let instance = [
+            MemoryCell::new(Felt252::ONE.into()),
+            MemoryCell::new(Felt252::TWO.into()),
+            MemoryCell::NONE,
+        ];
+        memory.data.push(instance.repeat(BATCH_SIZE + 2));
+        memory.data[0][BATCH_SIZE * STRIDE + OUTPUT] = MemoryCell::new((0, 0).into());
+        compare_serial::<true>(&memory, HashBuiltinRunner::new(None, true));
+        let hash = HashBuiltinRunner::new(None, true);
+        let mut checked = Vec::new();
+        let handled = hash
+            .verify_batches(&memory.data[0], |offset, _| {
+                checked.push(offset);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(handled, BATCH_SIZE);
+        assert!(checked
+            .into_iter()
+            .eq((OUTPUT..BATCH_SIZE * STRIDE).step_by(STRIDE)));
+        assert_eq!(
+            hash.verify_batches(&memory.data[0], |_, _| unreachable!())
+                .unwrap(),
+            BATCH_SIZE
+        );
+    }
 
     #[test]
     fn repeated_input_pairs_verify_each_instance_and_preserve_input_order() {

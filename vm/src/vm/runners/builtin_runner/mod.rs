@@ -361,7 +361,25 @@ impl BuiltinRunner {
 
         let segment_index = self.base();
         let segment = &memory.data[segment_index];
-        for (i, instance) in segment.chunks(stride).enumerate() {
+        let mut check = |offset: usize, value: MaybeRelocatable| {
+            match segment[offset].get_value() {
+                Some(actual) if actual != value => {
+                    return Err(VirtualMachineError::InconsistentAutoDeduction(Box::new((
+                        self.name(),
+                        value,
+                        Some(actual),
+                    ))));
+                }
+                None if FILL_HOLES => missing.push((offset, MemoryCell::new(value))),
+                _ => {}
+            }
+            Ok(())
+        };
+        let first = match self {
+            Self::Hash(hash) => hash.verify_batches(segment, &mut check)?,
+            _ => 0,
+        };
+        for (i, instance) in segment.chunks(stride).enumerate().skip(first) {
             if instance.len() <= inputs {
                 break;
             }
@@ -388,17 +406,7 @@ impl BuiltinRunner {
                         value
                     }
                 };
-                match cell.get_value() {
-                    Some(actual) if actual != value => {
-                        return Err(VirtualMachineError::InconsistentAutoDeduction(Box::new((
-                            self.name(),
-                            value,
-                            Some(actual),
-                        ))));
-                    }
-                    None if FILL_HOLES => missing.push((offset, MemoryCell::new(value))),
-                    _ => {}
-                }
+                check(offset, value)?;
             }
         }
         Ok(missing)
